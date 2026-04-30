@@ -193,6 +193,16 @@ export class RTCModule implements DCModule, IRTCOperations {
     if (!this.authInfo.token && (this.context as any)?.aiproxy && this.authInfo.themeAuthor) {
       try {
         const headers = this.buildAliyunTokenRefreshHeaders();
+        // eslint-disable-next-line no-console
+        console.warn("[RTC][diag] before GetAliyunV3Token", {
+          callerPubkey: (this.context as any)?.publicKey?.string?.(),
+          appId: this.authInfo.appId,
+          themeAuthor: this.authInfo.themeAuthor,
+          configTheme: this.authInfo.configTheme,
+          serviceName: this.authInfo.serviceName,
+          channelId: this.authInfo.channelId || this.authInfo.userId,
+          userId: this.authInfo.userId,
+        });
         const [authRes, err] = await (this.context as any).aiproxy.GetAliyunV3Token({
           channelId: this.authInfo.channelId || this.authInfo.userId, 
           userId: this.authInfo.userId,

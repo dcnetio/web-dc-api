@@ -46,6 +46,15 @@ export class RTMModule implements DCModule, IRTMOperations {
     // Auto-fetch token for main userBox if no token is provided but native config exists
     if (!this.authInfo.token && (this.context as any)?.aiproxy && this.authInfo.themeAuthor) {
       try {
+        // eslint-disable-next-line no-console
+        console.warn("[RTM][diag] before GetAliyunV3Token", {
+          callerPubkey: (this.context as any)?.publicKey?.string?.(),
+          appId: this.authInfo.appId,
+          themeAuthor: this.authInfo.themeAuthor,
+          configTheme: this.authInfo.configTheme,
+          serviceName: this.authInfo.serviceName,
+          userId: this.authInfo.userId,
+        });
         const [authRes, err] = await (this.context as any).aiproxy.GetAliyunV3Token({
           channelId: this.authInfo.userId,
           userId: this.authInfo.userId,

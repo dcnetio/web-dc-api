@@ -167,6 +167,47 @@ export class AIProxyManager {
       content = `${key}`;
     } else {
       serviceConfig.blockheight = blockHeight;
+      // 防御性归一化:dcnode 端 AIProxyConfig.Authorization 字段为 string(stringified JSON),
+      // 早期前端某些路径误传成了 object,导致 dcnode json.Unmarshal 失败、整条服务记录被丢弃。
+      // 这里在 SDK 入口统一兜底,确保任何调用方传入的 authorization 都是字符串。
+      if (
+        serviceConfig.authorization !== undefined &&
+        serviceConfig.authorization !== null &&
+        typeof serviceConfig.authorization !== "string"
+      ) {
+        try {
+          serviceConfig.authorization = JSON.stringify(
+            serviceConfig.authorization
+          );
+        } catch {
+          serviceConfig.authorization = String(serviceConfig.authorization);
+        }
+      }
+      // 同理:dcnode 端 ApiType / IsAIModel / Blockheight 字段都是 uint32,
+      // 早期前端某些路径(如子主题配置)把 apiType 传成了空字符串 "",会触发
+      // "cannot unmarshal string into Go struct field AIProxyConfig.apiType of type uint32",
+      // 同样导致整条服务记录被静默丢弃。这里在 SDK 入口统一把数值字段强制转 number。
+      const coerceUint = (v: unknown): number => {
+        if (typeof v === "number" && Number.isFinite(v)) return v >>> 0;
+        if (typeof v === "string") {
+          const trimmed = v.trim();
+          if (trimmed === "") return 0;
+          const n = Number(trimmed);
+          return Number.isFinite(n) ? n >>> 0 : 0;
+        }
+        if (typeof v === "boolean") return v ? 1 : 0;
+        return 0;
+      };
+      const sc = serviceConfig as unknown as Record<string, unknown>;
+      if (sc.apiType !== undefined && typeof sc.apiType !== "number") {
+        sc.apiType = coerceUint(sc.apiType);
+      }
+      if (sc.isAIModel !== undefined && typeof sc.isAIModel !== "number") {
+        sc.isAIModel = coerceUint(sc.isAIModel);
+      }
+      if (sc.blockheight !== undefined && typeof sc.blockheight !== "number") {
+        sc.blockheight = coerceUint(sc.blockheight);
+      }
       const value = JSON.stringify(serviceConfig);
       content = `${key}:${value}`;
     }
