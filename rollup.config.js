@@ -40,6 +40,9 @@ const basePlugins = [
       // 替换process.env等常见用法为浏览器兼容版本
       'process.env.NODE_ENV': JSON.stringify('production'),
       'process.browser': 'true',
+      // 屏蔽 @dingrtc/shared 内置的阿里云日志上报 URL，避免浏览器控制台出现
+      // ERR_CONNECTION_CLOSED 错误（Image beacon 请求改为 data: URI 不发起网络请求）
+      'https://onertc-client-zb.cn-zhangjiakou.log.aliyuncs.com/logstores/webtracking/track?APIVersion=0.6.0': 'data:,',
     },
   }),
   json(),
