@@ -1,6 +1,6 @@
 {
   "name": "web-dc-api",
-  "version": "0.2.24",
+  "version": "0.2.26",
   "description": "一个革命性的去中心化 Web 开发 SDK，让您无需任何服务器即可构建完整的互联网应用",
   "type": "module",
   "sideEffects": false,
@@ -13,7 +13,12 @@
       "import": "./dist/esm/index.js",
       "require": "./dist/cjs/index.cjs"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./patches": {
+      "types": "./dist/patches.d.ts",
+      "import": "./dist/esm/patches.js",
+      "require": "./dist/cjs/patches.cjs"
+    }
   },
   "repository": {
     "type": "git",
