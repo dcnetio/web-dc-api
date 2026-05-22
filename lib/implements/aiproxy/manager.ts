@@ -1,8 +1,10 @@
 import {
   AIProxyConfig,
+  AIServiceUsage,
   GetUserAIProxyAuthParams,
   OnStreamResponseType,
   ProxyCallConfig,
+  UserAIProxyAuthResult,
   UserProxyCallConfig,
 } from "../../common/types/types";
 import {
@@ -502,7 +504,8 @@ export class AIProxyManager {
               userPubkey.length + permission.length + 2 // +2 for the colon and the next colon
             );
             //解析到ProxyCallConfig结构
-            const authConfig = JSON.parse(authContentStr);
+            const parsed = JSON.parse(authContentStr);
+            const authConfig = Array.isArray(parsed) ? parsed : (parsed?.Exp ? [parsed] : parsed);
             allAuth.push({
               UserPubkey: userPubkey,
               permission: parseInt(permission), //转成数字
@@ -632,10 +635,69 @@ export class AIProxyManager {
       return [null, error];
     }
     try {
-      const authConfig = JSON.parse(authInfo);
-      return [authConfig, error];
-    } catch (error: any) {
+      const parsed = JSON.parse(this.extractLikelyJSON(authInfo));
+      // 新格式：{ authConfig: string, usageServices?: Record<string, AIServiceUsage> }
+      if (parsed && typeof parsed === "object" && "authConfig" in parsed) {
+        const innerConfig = parsed.authConfig ? JSON.parse(parsed.authConfig) : null;
+        return [innerConfig, null];
+      }
+      // 旧格式：直接是 ProxyCallConfig
+      return [parsed, null];
+    } catch (err: any) {
+      return [null, err];
+    }
+  }
+
+  /**
+   * 获取当前用户在其备份节点上的 AI 代理使用量统计
+   * 注意：该接口强制走 AccountBackupDc，不会切换到 themeAuthor 节点。
+   */
+  async GetUserOwnAIProxyUsage(
+    appId: string,
+    themeAuthor: string,
+    configTheme: string
+  ): Promise<[usageServices: Record<string, AIServiceUsage> | null, error: Error | null]> {
+    if (!this.context.publicKey) {
+      return [null, new Error("ErrConnectToAccountPeersFail")];
+    }
+    if (!configTheme.startsWith("keyvalue_")) {
+      configTheme = "keyvalue_" + configTheme;
+    }
+
+    const client = this.context.AccountBackupDc?.client || null;
+    if (client === null) {
+      return [null, new Error("ErrConnectToAccountPeersFail")];
+    }
+
+    if (client.peerAddr === null) {
+      return [null, new Error("ErrConnectToAccountPeersFail")];
+    }
+    if (client.token == "") {
+      await client.GetToken(
+        this.context.appInfo.appId || "",
+        this.context.publicKey.string(),
+        this.context.sign
+      );
+    }
+
+    const aiProxyClient = new AIProxyClient(client, this.context);
+    const [authInfo, error] = await aiProxyClient.GetUserOwnAIProxyAuth(
+      appId,
+      themeAuthor,
+      configTheme
+    );
+    if (error) {
       return [null, error];
+    }
+
+    try {
+      const parsed = JSON.parse(this.extractLikelyJSON(authInfo));
+      if (parsed && typeof parsed === "object" && "usageServices" in parsed) {
+        return [parsed.usageServices ?? {}, null];
+      }
+      return [{}, null];
+    } catch (err: any) {
+      return [null, err];
     }
   }
 
@@ -702,27 +764,35 @@ export class AIProxyManager {
       this.context.AccountBackupDc.client,
       this.context
     );
-    let res = await proxyClient.DoAIProxyCall(
-      context,
-      appId,
-      themeAuthor,
-      configTheme,
-      serviceName,
-      path || "",
-      headers || "",
-      reqBody,
-      model || "",
-      forceRefreshFlag,
-      blockHeight,
-      signature,
-      onStreamResponse
-    );
+    let res: number;
+    let callError: unknown;
+    try {
+      res = await proxyClient.DoAIProxyCall(
+        context,
+        appId,
+        themeAuthor,
+        configTheme,
+        serviceName,
+        path || "",
+        headers || "",
+        reqBody,
+        model || "",
+        forceRefreshFlag,
+        blockHeight,
+        signature,
+        onStreamResponse
+      );
+    } catch (e) {
+      callError = e;
+      res = -1;
+    }
+    if (callError !== undefined) throw callError;
     return res;
   }
 
   async GetUserAIProxyAuth(
     params: GetUserAIProxyAuthParams
-  ): Promise<[authConfigs: ProxyCallConfig[] | null, error: Error | null]> {
+  ): Promise<[result: UserAIProxyAuthResult | null, error: Error | null]> {
     if (!this.context.publicKey) {
       return [null, new Error("ErrConnectToAccountPeersFail")];
     }
@@ -762,18 +832,17 @@ export class AIProxyManager {
       return [null, error];
     }
     if (!authInfo) {
-      return [[], null];
+      return [{ authConfig: [] }, null];
     }
     try {
-      const authConfig = JSON.parse(authInfo);
-      // 判断是否是数组
-      if (!Array.isArray(authConfig)) {
-        if (!authConfig.Exp) {
-          return [[], null];
-        }
-        return [[authConfig], null];
+      const parsed = JSON.parse(authInfo);
+      if (Array.isArray(parsed)) {
+        return [{ authConfig: parsed as ProxyCallConfig[] }, null];
       }
-      return [authConfig as ProxyCallConfig[], null];
+      if (!parsed.Exp) {
+        return [{ authConfig: [] }, null];
+      }
+      return [{ authConfig: [parsed as ProxyCallConfig] }, null];
     } catch (error: any) {
       return [null, error];
     }

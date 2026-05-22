@@ -98,20 +98,53 @@ export interface ThemeComment {
   vaccount: string;
 }
 
+export interface AIServiceLimits {
+  Tlim?: number; //总积分限制
+  Dlim?: number; //日积分限制
+  Wlim?: number; //周积分限制
+  Mlim?: number; //月积分限制
+  Ylim?: number; //年积分限制
+}
+
+/** 单个服务的使用统计（只读，来自服务端 usageServices 字段） */
+export interface AIServiceUsage {
+  used?: number;     //总累计消耗积分
+  dayused?: number;  //当日消耗积分
+  weekused?: number; //本周消耗积分
+  monthused?: number;//本月消耗积分
+  yearused?: number; //本年消耗积分
+  count?: number;    //调用次数（每100次重置）
+  tlim?: number;     //总积分上限（全局桶用）
+  dlim?: number;     //日积分上限（全局桶用）
+  wlim?: number;     //周积分上限（全局桶用）
+  mlim?: number;     //月积分上限（全局桶用）
+  ylim?: number;     //年积分上限（全局桶用）
+}
+
+/** GetUserAIProxyAuth 返回值 */
+export interface UserAIProxyAuthResult {
+  authConfig: ProxyCallConfig[];                   //订阅配置列表
+  /** @deprecated 服务端已不再返回使用统计，保留字段仅供向后兼容，值始终为 undefined */
+  usageServices?: Record<string, AIServiceUsage>;
+}
+
 export interface ProxyCallConfig {
   No: number; //订阅序号,每次调用都必须在上次的基础上进行加1
-  Tlim?: number; //总访问次数限制
-  Dlim?: number; //日访问次数限制
-  Wlim?: number; //周访问次数限制
-  Mlim?: number; //月访问次数限制
-  Ylim?: number; //年访问次数限制
+  Tlim?: number; //全局总积分限制（兼容旧格式，推荐使用 services[""]）
+  Dlim?: number; //全局日积分限制（兼容旧格式）
+  Wlim?: number; //全局周积分限制（兼容旧格式）
+  Mlim?: number; //全局月积分限制（兼容旧格式）
+  Ylim?: number; //全局年积分限制（兼容旧格式）
   Exp?: number; //过期区块高度
+  services?: Record<string, AIServiceLimits>; //积分桶配置，key 为 "" 表示全局积分桶
 }
 
 export interface UserProxyCallConfig {
   UserPubkey: string; //用户公钥
   permission: number; //权限
   authConfig: ProxyCallConfig; //授权配置
+  /** @deprecated 服务端已不再返回使用统计，保留字段仅供向后兼容，值始终为 undefined */
+  usageServices?: Record<string, AIServiceUsage>;
 }
 
 export interface AIProxyRealtimeConnectionPreset {
@@ -131,6 +164,13 @@ export interface AIProxyRealtimeResponsePreset {
   actualDataField?: string;
   defaultExpiresIn?: number;
   reconnectOnRefresh?: boolean;
+  // Custom field name mappings for parsing main service response credentials (supports dotted paths)
+  responseTokenField?: string;
+  responseTempTokenField?: string;
+  responseApiKeyField?: string;
+  responseTempApiKeyField?: string;
+  responseExpiresInField?: string;
+  responseExpiresAtField?: string;
 }
 
 export interface AIProxyRealtimeCredentialExchangePreset {
@@ -227,18 +267,45 @@ export enum AIModelType {
   ModelType_SubTheme = 2
 }
 
+/**
+ * 动态计费规则配置，序列化为 JSON 字符串后存入 AIProxyConfig.costRule。
+ */
+export interface CostRuleConfig {
+  type: "lookup" | "linear" | "lookup_x_linear";
+  field: string;            // 主字段路径（"." 分隔多级）；后计费时从响应体取（除非配置了 responseField）
+  durationField?: string;   // lookup_x_linear：时长字段路径，单位秒
+  table?: Record<string, number>; // lookup / lookup_x_linear：字段值 → 积分(每秒单价) 映射
+  defaultCost?: number;     // 查表未命中时兜底积分/单价
+  rate?: number;            // linear：每单位对应积分数
+  min?: number;             // 结果最小积分（0 不限）
+  max?: number;             // 结果最大积分（0 不限）
+  postPaid?: boolean;       // true=后计费：请求时不扣费，响应返回后从响应体提取字段计算并扣除
+  responseField?: string;   // 后计费模式下响应体中的计费字段路径；为空则复用 field
+  minBalance?: number;      // 后计费模式下调用前要求用户剩余积分不低于此值；0 或未配置表示不检查
+}
+
 export interface AIProxyConfig {
   service: string; // 服务名称
   isAIModel: AIModelType; // 0: AI模型 1: MCPServer 2: subtopic
-  apiType: number; // 当type 为0时起作用,表示模型的接口类型,如0:anthropic,1:openai 2:ollama 3:googleai 4:azureopenai
+  apiType: number; // 当type 为0时起作用,表示模型的接口类型,如0:anthropic,1:openai 2:ollama 3:googleai 4:azureopenai 8:dashscope 9:dashscope_media
   authorization: string;
   endpoint: string;
   organization: string; // 组织名称或ID
   apiVersion: string; // api版本号
   modelConfig: ModelConfig; // 模型配置
   remark: string;
+  dataFormat?: string; // 模型数据格式的key
+  reqMethod?: string;
+  isAsync?: boolean;
+  pollServiceName?: string;
+  taskIdField?: string;
+  cost?: number; // 每次调用从全局积分桶扣减的积分数，0或未配置时默认为1
+  costRule?: string; // 动态计费规则JSON (CostRuleConfig)，配置后按请求体参数动态计算cost，覆盖cost字段
+  inputTokenRate?: number; // 按Token计费：每1000个输入Token消耗的积分数（配置后覆盖cost/costRule）
+  outputTokenRate?: number; // 按Token计费：每1000个输出Token消耗的积分数（配置后覆盖cost/costRule）
   realtime?: AIProxyRealtimeConfig; // 实时调用扩展配置
-  signature?: AIProxySignatureConfig; // 动态签名配置
+  signature?: AIProxySignatureConfig; // 签名规则配置
+  disableAllAccess?: boolean; // 为true时，禁止通过"all"通配权限访问此服务，仅允许被单独授权的用户访问
   blockheight?: number; // 可以不设置,由sdk自动设置
   timestamp?: number; // 设置时间戳,DC节点自动设置
   userPubkey?: string; // 设置配置用户公钥,DC节点自动设置

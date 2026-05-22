@@ -18621,6 +18621,15 @@ export namespace dcnet {
 
             /** DeductUserAIProxyOpTimesRequest theme */
             theme?: (Uint8Array|null);
+
+            /** DeductUserAIProxyOpTimesRequest service */
+            service?: (Uint8Array|null);
+
+            /** DeductUserAIProxyOpTimesRequest cost */
+            cost?: (number|null);
+
+            /** DeductUserAIProxyOpTimesRequest usedStats */
+            usedStats?: (Uint8Array|null);
         }
 
         /** Represents a DeductUserAIProxyOpTimesRequest. */
@@ -18643,6 +18652,15 @@ export namespace dcnet {
 
             /** DeductUserAIProxyOpTimesRequest theme. */
             public theme: Uint8Array;
+
+            /** DeductUserAIProxyOpTimesRequest service. */
+            public service: Uint8Array;
+
+            /** DeductUserAIProxyOpTimesRequest cost. */
+            public cost: number;
+
+            /** DeductUserAIProxyOpTimesRequest usedStats. */
+            public usedStats: Uint8Array;
 
             /**
              * Creates a new DeductUserAIProxyOpTimesRequest instance using the specified properties.
@@ -18727,6 +18745,9 @@ export namespace dcnet {
 
             /** DeductUserAIProxyOpTimesReply flag */
             flag?: (number|null);
+
+            /** DeductUserAIProxyOpTimesReply usedStats */
+            usedStats?: (Uint8Array|null);
         }
 
         /** Represents a DeductUserAIProxyOpTimesReply. */
@@ -18740,6 +18761,9 @@ export namespace dcnet {
 
             /** DeductUserAIProxyOpTimesReply flag. */
             public flag: number;
+
+            /** DeductUserAIProxyOpTimesReply usedStats. */
+            public usedStats: Uint8Array;
 
             /**
              * Creates a new DeductUserAIProxyOpTimesReply instance using the specified properties.
@@ -19980,6 +20004,9 @@ export namespace dcnet {
 
             /** DoAIProxyCallRequest signature */
             signature?: (Uint8Array|null);
+
+            /** DoAIProxyCallRequest vaccount */
+            vaccount?: (Uint8Array|null);
         }
 
         /** Represents a DoAIProxyCallRequest. */
@@ -20023,6 +20050,9 @@ export namespace dcnet {
 
             /** DoAIProxyCallRequest signature. */
             public signature: Uint8Array;
+
+            /** DoAIProxyCallRequest vaccount. */
+            public vaccount: Uint8Array;
 
             /**
              * Creates a new DoAIProxyCallRequest instance using the specified properties.
@@ -20249,6 +20279,9 @@ export namespace dcnet {
 
             /** CreateAIProxyCallTaskRequest signature */
             signature?: (Uint8Array|null);
+
+            /** CreateAIProxyCallTaskRequest vaccount */
+            vaccount?: (Uint8Array|null);
         }
 
         /** Represents a CreateAIProxyCallTaskRequest. */
@@ -20295,6 +20328,9 @@ export namespace dcnet {
 
             /** CreateAIProxyCallTaskRequest signature. */
             public signature: Uint8Array;
+
+            /** CreateAIProxyCallTaskRequest vaccount. */
+            public vaccount: Uint8Array;
 
             /**
              * Creates a new CreateAIProxyCallTaskRequest instance using the specified properties.
