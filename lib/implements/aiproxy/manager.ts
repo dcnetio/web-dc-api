@@ -400,10 +400,10 @@ export class AIProxyManager {
     configTheme: string,
     vaccount?: string
   ): Promise<
-    [UserProxyCallConfig[] | null, AIProxyConfig[] | null, Error | null]
+    [UserProxyCallConfig[] | null, AIProxyConfig[] | null, number, Uint8Array | null, Error | null]
   > {
     if (!this.context.publicKey) {
-      return [null, null, Errors.ErrAccountPublicKeyIsNull];
+      return [null, null, 0, null, Errors.ErrAccountPublicKeyIsNull];
     }
     if (!configTheme.startsWith("keyvalue_")) {
       configTheme = "keyvalue_" + configTheme;
@@ -416,15 +416,15 @@ export class AIProxyManager {
         Ed25519PubKey.edPubkeyFromStr(themeAuthor);
       client = await this.dc.connectToUserDcPeer(authorPublicKey.raw);
       if (!client) {
-        return [null, null, Errors.ErrNoDcPeerConnected];
+        return [null, null, 0, null, Errors.ErrNoDcPeerConnected];
       }
     }
     if (client === null) {
-      return [null, null, new Error("ErrConnectToAccountPeersFail")];
+      return [null, null, 0, null, new Error("ErrConnectToAccountPeersFail")];
     }
 
     if (client.peerAddr === null) {
-      return [null, null, new Error("ErrConnectToAccountPeersFail")];
+      return [null, null, 0, null, new Error("ErrConnectToAccountPeersFail")];
     }
     if (client.token == "") {
       await client.GetToken(
@@ -435,25 +435,25 @@ export class AIProxyManager {
     }
     try {
       const aiProxyClient = new AIProxyClient(client, this.context);
-      const [configData, error] = await aiProxyClient.GetAIProxyConfig(
+      const [configData, userCount, nextSeekKey, error] = await aiProxyClient.GetAIProxyConfig(
         appId,
         themeAuthor,
         configTheme
       );
       if (error) {
-        return [null, null, error];
+        return [null, null, 0, null, error];
       }
       if (!configData) {
-        return [[], [], null];
+        return [[], [], userCount, nextSeekKey, null];
       }
       const result = await this.handleAllConfig(configData);
       if (!result) {
-        return [[], [], null];
+        return [[], [], userCount, nextSeekKey, null];
       }
       const [allAuth, allContent] = result;
-      return [allAuth, allContent, null];
+      return [allAuth, allContent, userCount, nextSeekKey, null];
     } catch (error) {
-      return [null, null, error as Error];
+      return [null, null, 0, null, error as Error];
     }
   }
 
@@ -492,23 +492,34 @@ export class AIProxyManager {
               console.warn("无效的授权信息格式:", contentStr);
               continue; // 如果格式不正确，跳过
             }
-            const parts = authContent.split(":");
-            if (parts.length < 2) {
-              console.warn("无效的授权信息格式:", authContent);
-              continue; // 如果格式不正确，跳过
+            // 格式: $$auth$$:<commentKey>:<userPubkey>:<authJSON>
+            // commentKey = "<blockheight>/<commentCid>"，不含冒号
+            // userPubkey = multibase 字符串，不含冒号
+            const firstColon = authContent.indexOf(":");
+            if (firstColon < 0) {
+              console.warn("无效的授权信息格式(缺少userPubkey):", authContent);
+              continue;
             }
-            //解析出userpubkey
-            const userPubkey = parts[0] || "";
-            const permission = parts[1] || "";
-            const authContentStr = authContent.substring(
-              userPubkey.length + permission.length + 2 // +2 for the colon and the next colon
-            );
+            const commentKey = authContent.substring(0, firstColon);
+            const rest = authContent.substring(firstColon + 1);
+            const secondColon = rest.indexOf(":");
+            if (secondColon < 0) {
+              console.warn("无效的授权信息格式(缺少authJSON):", authContent);
+              continue;
+            }
+            const userPubkey = rest.substring(0, secondColon);
+            const authContentStr = rest.substring(secondColon + 1);
+            if (!userPubkey) {
+              console.warn("授权信息userPubkey为空:", commentKey);
+              continue;
+            }
             //解析到ProxyCallConfig结构
             const parsed = JSON.parse(authContentStr);
             const authConfig = Array.isArray(parsed) ? parsed : (parsed?.Exp ? [parsed] : parsed);
             allAuth.push({
               UserPubkey: userPubkey,
-              permission: parseInt(permission), //转成数字
+              commentKey: commentKey,
+              permission: 1, // auth记录存在即表示有访问权限
               authConfig: authConfig,
             });
           } catch (error) {
@@ -681,7 +692,7 @@ export class AIProxyManager {
     }
 
     const aiProxyClient = new AIProxyClient(client, this.context);
-    const [authInfo, error] = await aiProxyClient.GetUserOwnAIProxyAuth(
+    const [usageInfo, error] = await aiProxyClient.GetUserOwnAIProxyUsage(
       appId,
       themeAuthor,
       configTheme
@@ -691,9 +702,12 @@ export class AIProxyManager {
     }
 
     try {
-      const parsed = JSON.parse(this.extractLikelyJSON(authInfo));
+      const parsed = JSON.parse(this.extractLikelyJSON(usageInfo));
       if (parsed && typeof parsed === "object" && "usageServices" in parsed) {
         return [parsed.usageServices ?? {}, null];
+      }
+      if (parsed && typeof parsed === "object") {
+        return [parsed as Record<string, AIServiceUsage>, null];
       }
       return [{}, null];
     } catch (err: any) {

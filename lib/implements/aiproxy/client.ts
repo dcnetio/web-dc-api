@@ -27,7 +27,7 @@ export class AIProxyClient {
     appId: string,
     themeAuthor: string,
     configTheme: string
-  ): Promise<[configData: string, error: Error | null]> {
+  ): Promise<[configData: string, userCount: number, nextSeekKey: Uint8Array | null, error: Error | null]> {
     const message = new dcnet.pb.GetAIProxyConfigRequest({});
     message.appId = new TextEncoder().encode(appId);
     message.themeAuthor = new TextEncoder().encode(themeAuthor);
@@ -42,18 +42,24 @@ export class AIProxyClient {
       this.client.token,
       this.client.protocol
     );
+    const decodeReply = (reply: Uint8Array): [string, number, Uint8Array | null] => {
+      const decoded = dcnet.pb.GetAIProxyConfigReply.decode(reply);
+      if (decoded.flag != 0) {
+        throw new Error(Errors.INVALID_TOKEN.message + " flag:" + decoded.flag);
+      }
+      const configData = new TextDecoder().decode(decoded.configData);
+      const userCount = decoded.userCount ? Number(decoded.userCount) : 0;
+      const nextSeekKey = decoded.nextSeekKey && decoded.nextSeekKey.length > 0 ? decoded.nextSeekKey : null;
+      return [configData, userCount, nextSeekKey];
+    };
     try {
       const reply = await grpcClient.unaryCall(
         "/dcnet.pb.Service/GetAIProxyConfig",
         messageBytes,
         30000
       );
-      const decoded = dcnet.pb.GetAIProxyConfigReply.decode(reply);
-      if (decoded.flag != 0) {
-        throw new Error(Errors.INVALID_TOKEN.message + " flag:" + decoded.flag);
-      }
-      const configData = new TextDecoder().decode(decoded.configData);
-      return [configData, null];
+      const [configData, userCount, nextSeekKey] = decodeReply(reply);
+      return [configData, userCount, nextSeekKey, null];
     } catch (error) {
       if (
         typeof error === "object" &&
@@ -78,14 +84,8 @@ export class AIProxyClient {
           messageBytes,
           30000
         );
-        const decoded = dcnet.pb.GetAIProxyConfigReply.decode(reply);
-        if (decoded.flag != 0) {
-          throw new Error(
-            Errors.INVALID_TOKEN.message + " flag:" + decoded.flag
-          );
-        }
-        const configData = new TextDecoder().decode(decoded.configData);
-        return [configData, null];
+        const [configData, userCount, nextSeekKey] = decodeReply(reply);
+        return [configData, userCount, nextSeekKey, null];
       }
       console.warn("GetAIProxyConfig error:", error);
       throw error;
@@ -154,6 +154,72 @@ export class AIProxyClient {
         }
         const authInfo = new TextDecoder().decode(decoded.authInfo);
         return [authInfo, null];
+      }
+      return ["", error instanceof Error ? error : new Error(String(error))];
+    }
+  }
+
+  async GetUserOwnAIProxyUsage(
+    appId: string,
+    themeAuthor: string,
+    configTheme: string
+  ): Promise<[usageInfo: string, error: Error | null]> {
+    const message = new dcnet.pb.GetUserOwnAIProxyAuthRequest({});
+    message.appId = new TextEncoder().encode(appId);
+    message.themeAuthor = new TextEncoder().encode(themeAuthor);
+    message.theme = new TextEncoder().encode(configTheme);
+    const messageBytes =
+      dcnet.pb.GetUserOwnAIProxyAuthRequest.encode(message).finish();
+    const grpcClient = new Libp2pGrpcClient(
+      this.client.p2pNode,
+      this.client.peerAddr,
+      this.client.token,
+      this.client.protocol
+    );
+    try {
+      const reply = await grpcClient.unaryCall(
+        "/dcnet.pb.Service/GetUserOwnAIProxyUsage",
+        messageBytes,
+        30000
+      );
+      const decoded = dcnet.pb.GetUserOwnAIProxyAuthReply.decode(reply);
+      if (decoded.flag != 0) {
+        throw new Error(Errors.INVALID_TOKEN.message + " flag:" + decoded.flag);
+      }
+      const usageInfo = new TextDecoder().decode(decoded.authInfo);
+      return [usageInfo, null];
+    } catch (error) {
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        "message" in error &&
+        typeof (error as any).message === "string" &&
+        (error as any).message.indexOf(Errors.INVALID_TOKEN.message) != -1
+      ) {
+        const token = await this.client.GetToken(
+          this.context.appInfo.appId || "",
+          this.context.getPublicKey().string(),
+          (payload: Uint8Array): Promise<Uint8Array> => {
+            return this.context.sign(payload);
+          }
+        );
+        if (!token) {
+          throw new Error(Errors.INVALID_TOKEN.message);
+        }
+        const reply = await grpcClient.unaryCall(
+          "/dcnet.pb.Service/GetUserOwnAIProxyUsage",
+          messageBytes,
+          30000
+        );
+        const decoded = dcnet.pb.GetUserOwnAIProxyAuthReply.decode(reply);
+        if (decoded.flag != 0) {
+          return [
+            "",
+            new Error(Errors.INVALID_TOKEN.message + " flag:" + decoded.flag),
+          ];
+        }
+        const usageInfo = new TextDecoder().decode(decoded.authInfo);
+        return [usageInfo, null];
       }
       return ["", error instanceof Error ? error : new Error(String(error))];
     }

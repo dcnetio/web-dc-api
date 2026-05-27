@@ -86,12 +86,12 @@ export interface IAIProxyOperations {
 
   /**
    * 获取AI代理的所有配置
-   * 包括服务与授权列表
+   * 包括服务与授权列表（始终返回前50条授权用户记录）
    * @param appId 应用ID
    * @param themeAuthor 主题作者的公钥
    * @param configTheme 配置主题
    * @param vaccount 虚拟账户(可选)
-   * @returns [用户授权配置列表, AI代理配置列表, 错误信息]
+   * @returns [用户授权配置列表(前50条), AI代理配置列表, 授权用户总数, 下一页游标(非空时可传给 GetThemeAuthList 获取更多), 错误信息]
    */
   GetAIProxyConfig(
     appId: string,
@@ -99,7 +99,7 @@ export interface IAIProxyOperations {
     configTheme: string,
     vaccount?: string
   ): Promise<
-    [UserProxyCallConfig[] | null, AIProxyConfig[] | null, Error | null]
+    [UserProxyCallConfig[] | null, AIProxyConfig[] | null, number, Uint8Array | null, Error | null]
   >;
 
   /**

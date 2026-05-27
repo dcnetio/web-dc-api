@@ -923,6 +923,19 @@ message GetThemeAuthListReply{
     bytes authListData = 3; //如果请求设置了returnData为true,则直接返回列表数据
 }
 
+// 获取授权列表的用户数量统计
+message GetAuthListUserCountRequest{
+    bytes theme = 1;      // 主题名称(带或不带 _authlist 后缀均可)
+    bytes appId = 2;      // 应用标志
+    bytes themeAuthor = 3;// 主题作者 pubkey
+    bytes vaccount = 4;   // 虚拟账号，可选
+}
+
+message GetAuthListUserCountReply{
+    uint32 flag = 1;  // 0:成功
+    int64 count = 2;  // 授权列表中的用户数量
+}
+
 message GetUserCommentsRequest{
     bytes appId = 1; //应用标志
     bytes UserPubkey = 2;//发布评论的用户pubkey
@@ -1255,6 +1268,18 @@ message GetAIProxyConfigFromPeerReply {
    
 }
 
+message GetAIProxyUsageFromPeerRequest {
+     bytes theme = 1;
+     bytes appId = 2;
+     bytes themeAuthor = 3;
+     bytes UserPubkey = 4;
+}
+
+message GetAIProxyUsageFromPeerReply {
+    uint32 flag = 1;
+    bytes usedStats = 2; //序列化后的 AIUserAccessCount，仅用于 MergeUsedStats
+}
+
 
 message GetAIProxyConfigRequest {
     bytes theme = 1; //状态汇聚对象CID
@@ -1268,6 +1293,8 @@ message GetAIProxyConfigReply {
    bytes proxyConfigCid = 2; //获取的配置结果集，存入ipfs网络中后反馈的cid，客户端再通过 getFile获取,包括了配置列表和所有用户的授权信息
    bytes aeskey = 3; //配置信息的aes加密key
    bytes configData = 4; //直接返回的配置数据
+   int64 userCount = 5; //授权用户总数量
+   bytes nextSeekKey = 6; //下一页游标，非空表示还有更多授权用户，可用此key再次请求
 }
 
 message GetUserOwnAIProxyAuthRequest {
@@ -1578,6 +1605,8 @@ service Service {
      //获取指定已开通对象的权限列表(对GetThemeComments进行包装，增加权限判断)//ok
      rpc GetThemeAuthList(GetThemeAuthListRequest) returns (GetThemeAuthListReply){}
 
+    //获取授权列表的用户数量统计
+    rpc GetAuthListUserCount(GetAuthListUserCountRequest) returns (GetAuthListUserCountReply){}
 
        //获取用户自己在指定主题对象下的权限配置信息
     rpc GetUserOwnAuthInfo(GetUserOwnAuthInfoRequest) returns (GetUserOwnAuthInfoReply) {}
@@ -1658,11 +1687,17 @@ service Service {
     // 申请AI模型或者MCPServer的访问权限
     rpc GetAIProxyConfigFromPeer(GetAIProxyConfigFromPeerRequest) returns (GetAIProxyConfigFromPeerReply) {}
 
+    // 获取用户在指定 AI 代理主题下的已用统计（调用次数/周期统计）
+    rpc GetAIProxyUsageFromPeer(GetAIProxyUsageFromPeerRequest) returns (GetAIProxyUsageFromPeerReply) {}
+
     //获取AI模型或者MCPServer代理的配置信息
     rpc GetAIProxyConfig(GetAIProxyConfigRequest) returns (GetAIProxyConfigReply) {}
 
      //AI相关代理的调用,包括代理与AI的通信或者与MCPServer的通信
     rpc DoAIProxyCall(DoAIProxyCallRequest) returns (stream DoAIProxyCallReply) {}
+
+    // 获取当前用户在其备份节点上的 AI 代理使用量统计（与配置来源分离）
+    rpc GetUserOwnAIProxyUsage(GetUserOwnAIProxyAuthRequest) returns (GetUserOwnAIProxyAuthReply) {}
 
     //创建AI模型的调用任务,返回任务ID,任务ID可以用于后续获取任务结果
     rpc CreateAIProxyCallTask(CreateAIProxyCallTaskRequest) returns (CreateAIProxyCallTaskReply) {}

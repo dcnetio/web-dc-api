@@ -14164,6 +14164,224 @@ export namespace dcnet {
             public static getTypeUrl(typeUrlPrefix?: string): string;
         }
 
+        /** Properties of a GetAuthListUserCountRequest. */
+        interface IGetAuthListUserCountRequest {
+
+            /** GetAuthListUserCountRequest theme */
+            theme?: (Uint8Array|null);
+
+            /** GetAuthListUserCountRequest appId */
+            appId?: (Uint8Array|null);
+
+            /** GetAuthListUserCountRequest themeAuthor */
+            themeAuthor?: (Uint8Array|null);
+
+            /** GetAuthListUserCountRequest vaccount */
+            vaccount?: (Uint8Array|null);
+        }
+
+        /** Represents a GetAuthListUserCountRequest. */
+        class GetAuthListUserCountRequest implements IGetAuthListUserCountRequest {
+
+            /**
+             * Constructs a new GetAuthListUserCountRequest.
+             * @param [properties] Properties to set
+             */
+            constructor(properties?: dcnet.pb.IGetAuthListUserCountRequest);
+
+            /** GetAuthListUserCountRequest theme. */
+            public theme: Uint8Array;
+
+            /** GetAuthListUserCountRequest appId. */
+            public appId: Uint8Array;
+
+            /** GetAuthListUserCountRequest themeAuthor. */
+            public themeAuthor: Uint8Array;
+
+            /** GetAuthListUserCountRequest vaccount. */
+            public vaccount: Uint8Array;
+
+            /**
+             * Creates a new GetAuthListUserCountRequest instance using the specified properties.
+             * @param [properties] Properties to set
+             * @returns GetAuthListUserCountRequest instance
+             */
+            public static create(properties?: dcnet.pb.IGetAuthListUserCountRequest): dcnet.pb.GetAuthListUserCountRequest;
+
+            /**
+             * Encodes the specified GetAuthListUserCountRequest message. Does not implicitly {@link dcnet.pb.GetAuthListUserCountRequest.verify|verify} messages.
+             * @param message GetAuthListUserCountRequest message or plain object to encode
+             * @param [writer] Writer to encode to
+             * @returns Writer
+             */
+            public static encode(message: dcnet.pb.IGetAuthListUserCountRequest, writer?: $protobuf.Writer): $protobuf.Writer;
+
+            /**
+             * Encodes the specified GetAuthListUserCountRequest message, length delimited. Does not implicitly {@link dcnet.pb.GetAuthListUserCountRequest.verify|verify} messages.
+             * @param message GetAuthListUserCountRequest message or plain object to encode
+             * @param [writer] Writer to encode to
+             * @returns Writer
+             */
+            public static encodeDelimited(message: dcnet.pb.IGetAuthListUserCountRequest, writer?: $protobuf.Writer): $protobuf.Writer;
+
+            /**
+             * Decodes a GetAuthListUserCountRequest message from the specified reader or buffer.
+             * @param reader Reader or buffer to decode from
+             * @param [length] Message length if known beforehand
+             * @returns GetAuthListUserCountRequest
+             * @throws {Error} If the payload is not a reader or valid buffer
+             * @throws {$protobuf.util.ProtocolError} If required fields are missing
+             */
+            public static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): dcnet.pb.GetAuthListUserCountRequest;
+
+            /**
+             * Decodes a GetAuthListUserCountRequest message from the specified reader or buffer, length delimited.
+             * @param reader Reader or buffer to decode from
+             * @returns GetAuthListUserCountRequest
+             * @throws {Error} If the payload is not a reader or valid buffer
+             * @throws {$protobuf.util.ProtocolError} If required fields are missing
+             */
+            public static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): dcnet.pb.GetAuthListUserCountRequest;
+
+            /**
+             * Verifies a GetAuthListUserCountRequest message.
+             * @param message Plain object to verify
+             * @returns `null` if valid, otherwise the reason why it is not
+             */
+            public static verify(message: { [k: string]: any }): (string|null);
+
+            /**
+             * Creates a GetAuthListUserCountRequest message from a plain object. Also converts values to their respective internal types.
+             * @param object Plain object
+             * @returns GetAuthListUserCountRequest
+             */
+            public static fromObject(object: { [k: string]: any }): dcnet.pb.GetAuthListUserCountRequest;
+
+            /**
+             * Creates a plain object from a GetAuthListUserCountRequest message. Also converts values to other types if specified.
+             * @param message GetAuthListUserCountRequest
+             * @param [options] Conversion options
+             * @returns Plain object
+             */
+            public static toObject(message: dcnet.pb.GetAuthListUserCountRequest, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+            /**
+             * Converts this GetAuthListUserCountRequest to JSON.
+             * @returns JSON object
+             */
+            public toJSON(): { [k: string]: any };
+
+            /**
+             * Gets the default type url for GetAuthListUserCountRequest
+             * @param [typeUrlPrefix] your custom typeUrlPrefix(default "type.googleapis.com")
+             * @returns The default type url
+             */
+            public static getTypeUrl(typeUrlPrefix?: string): string;
+        }
+
+        /** Properties of a GetAuthListUserCountReply. */
+        interface IGetAuthListUserCountReply {
+
+            /** GetAuthListUserCountReply flag */
+            flag?: (number|null);
+
+            /** GetAuthListUserCountReply count */
+            count?: (number|Long|null);
+        }
+
+        /** Represents a GetAuthListUserCountReply. */
+        class GetAuthListUserCountReply implements IGetAuthListUserCountReply {
+
+            /**
+             * Constructs a new GetAuthListUserCountReply.
+             * @param [properties] Properties to set
+             */
+            constructor(properties?: dcnet.pb.IGetAuthListUserCountReply);
+
+            /** GetAuthListUserCountReply flag. */
+            public flag: number;
+
+            /** GetAuthListUserCountReply count. */
+            public count: (number|Long);
+
+            /**
+             * Creates a new GetAuthListUserCountReply instance using the specified properties.
+             * @param [properties] Properties to set
+             * @returns GetAuthListUserCountReply instance
+             */
+            public static create(properties?: dcnet.pb.IGetAuthListUserCountReply): dcnet.pb.GetAuthListUserCountReply;
+
+            /**
+             * Encodes the specified GetAuthListUserCountReply message. Does not implicitly {@link dcnet.pb.GetAuthListUserCountReply.verify|verify} messages.
+             * @param message GetAuthListUserCountReply message or plain object to encode
+             * @param [writer] Writer to encode to
+             * @returns Writer
+             */
+            public static encode(message: dcnet.pb.IGetAuthListUserCountReply, writer?: $protobuf.Writer): $protobuf.Writer;
+
+            /**
+             * Encodes the specified GetAuthListUserCountReply message, length delimited. Does not implicitly {@link dcnet.pb.GetAuthListUserCountReply.verify|verify} messages.
+             * @param message GetAuthListUserCountReply message or plain object to encode
+             * @param [writer] Writer to encode to
+             * @returns Writer
+             */
+            public static encodeDelimited(message: dcnet.pb.IGetAuthListUserCountReply, writer?: $protobuf.Writer): $protobuf.Writer;
+
+            /**
+             * Decodes a GetAuthListUserCountReply message from the specified reader or buffer.
+             * @param reader Reader or buffer to decode from
+             * @param [length] Message length if known beforehand
+             * @returns GetAuthListUserCountReply
+             * @throws {Error} If the payload is not a reader or valid buffer
+             * @throws {$protobuf.util.ProtocolError} If required fields are missing
+             */
+            public static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): dcnet.pb.GetAuthListUserCountReply;
+
+            /**
+             * Decodes a GetAuthListUserCountReply message from the specified reader or buffer, length delimited.
+             * @param reader Reader or buffer to decode from
+             * @returns GetAuthListUserCountReply
+             * @throws {Error} If the payload is not a reader or valid buffer
+             * @throws {$protobuf.util.ProtocolError} If required fields are missing
+             */
+            public static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): dcnet.pb.GetAuthListUserCountReply;
+
+            /**
+             * Verifies a GetAuthListUserCountReply message.
+             * @param message Plain object to verify
+             * @returns `null` if valid, otherwise the reason why it is not
+             */
+            public static verify(message: { [k: string]: any }): (string|null);
+
+            /**
+             * Creates a GetAuthListUserCountReply message from a plain object. Also converts values to their respective internal types.
+             * @param object Plain object
+             * @returns GetAuthListUserCountReply
+             */
+            public static fromObject(object: { [k: string]: any }): dcnet.pb.GetAuthListUserCountReply;
+
+            /**
+             * Creates a plain object from a GetAuthListUserCountReply message. Also converts values to other types if specified.
+             * @param message GetAuthListUserCountReply
+             * @param [options] Conversion options
+             * @returns Plain object
+             */
+            public static toObject(message: dcnet.pb.GetAuthListUserCountReply, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+            /**
+             * Converts this GetAuthListUserCountReply to JSON.
+             * @returns JSON object
+             */
+            public toJSON(): { [k: string]: any };
+
+            /**
+             * Gets the default type url for GetAuthListUserCountReply
+             * @param [typeUrlPrefix] your custom typeUrlPrefix(default "type.googleapis.com")
+             * @returns The default type url
+             */
+            public static getTypeUrl(typeUrlPrefix?: string): string;
+        }
+
         /** Properties of a GetUserCommentsRequest. */
         interface IGetUserCommentsRequest {
 
@@ -19285,6 +19503,224 @@ export namespace dcnet {
             public static getTypeUrl(typeUrlPrefix?: string): string;
         }
 
+        /** Properties of a GetAIProxyUsageFromPeerRequest. */
+        interface IGetAIProxyUsageFromPeerRequest {
+
+            /** GetAIProxyUsageFromPeerRequest theme */
+            theme?: (Uint8Array|null);
+
+            /** GetAIProxyUsageFromPeerRequest appId */
+            appId?: (Uint8Array|null);
+
+            /** GetAIProxyUsageFromPeerRequest themeAuthor */
+            themeAuthor?: (Uint8Array|null);
+
+            /** GetAIProxyUsageFromPeerRequest UserPubkey */
+            UserPubkey?: (Uint8Array|null);
+        }
+
+        /** Represents a GetAIProxyUsageFromPeerRequest. */
+        class GetAIProxyUsageFromPeerRequest implements IGetAIProxyUsageFromPeerRequest {
+
+            /**
+             * Constructs a new GetAIProxyUsageFromPeerRequest.
+             * @param [properties] Properties to set
+             */
+            constructor(properties?: dcnet.pb.IGetAIProxyUsageFromPeerRequest);
+
+            /** GetAIProxyUsageFromPeerRequest theme. */
+            public theme: Uint8Array;
+
+            /** GetAIProxyUsageFromPeerRequest appId. */
+            public appId: Uint8Array;
+
+            /** GetAIProxyUsageFromPeerRequest themeAuthor. */
+            public themeAuthor: Uint8Array;
+
+            /** GetAIProxyUsageFromPeerRequest UserPubkey. */
+            public UserPubkey: Uint8Array;
+
+            /**
+             * Creates a new GetAIProxyUsageFromPeerRequest instance using the specified properties.
+             * @param [properties] Properties to set
+             * @returns GetAIProxyUsageFromPeerRequest instance
+             */
+            public static create(properties?: dcnet.pb.IGetAIProxyUsageFromPeerRequest): dcnet.pb.GetAIProxyUsageFromPeerRequest;
+
+            /**
+             * Encodes the specified GetAIProxyUsageFromPeerRequest message. Does not implicitly {@link dcnet.pb.GetAIProxyUsageFromPeerRequest.verify|verify} messages.
+             * @param message GetAIProxyUsageFromPeerRequest message or plain object to encode
+             * @param [writer] Writer to encode to
+             * @returns Writer
+             */
+            public static encode(message: dcnet.pb.IGetAIProxyUsageFromPeerRequest, writer?: $protobuf.Writer): $protobuf.Writer;
+
+            /**
+             * Encodes the specified GetAIProxyUsageFromPeerRequest message, length delimited. Does not implicitly {@link dcnet.pb.GetAIProxyUsageFromPeerRequest.verify|verify} messages.
+             * @param message GetAIProxyUsageFromPeerRequest message or plain object to encode
+             * @param [writer] Writer to encode to
+             * @returns Writer
+             */
+            public static encodeDelimited(message: dcnet.pb.IGetAIProxyUsageFromPeerRequest, writer?: $protobuf.Writer): $protobuf.Writer;
+
+            /**
+             * Decodes a GetAIProxyUsageFromPeerRequest message from the specified reader or buffer.
+             * @param reader Reader or buffer to decode from
+             * @param [length] Message length if known beforehand
+             * @returns GetAIProxyUsageFromPeerRequest
+             * @throws {Error} If the payload is not a reader or valid buffer
+             * @throws {$protobuf.util.ProtocolError} If required fields are missing
+             */
+            public static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): dcnet.pb.GetAIProxyUsageFromPeerRequest;
+
+            /**
+             * Decodes a GetAIProxyUsageFromPeerRequest message from the specified reader or buffer, length delimited.
+             * @param reader Reader or buffer to decode from
+             * @returns GetAIProxyUsageFromPeerRequest
+             * @throws {Error} If the payload is not a reader or valid buffer
+             * @throws {$protobuf.util.ProtocolError} If required fields are missing
+             */
+            public static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): dcnet.pb.GetAIProxyUsageFromPeerRequest;
+
+            /**
+             * Verifies a GetAIProxyUsageFromPeerRequest message.
+             * @param message Plain object to verify
+             * @returns `null` if valid, otherwise the reason why it is not
+             */
+            public static verify(message: { [k: string]: any }): (string|null);
+
+            /**
+             * Creates a GetAIProxyUsageFromPeerRequest message from a plain object. Also converts values to their respective internal types.
+             * @param object Plain object
+             * @returns GetAIProxyUsageFromPeerRequest
+             */
+            public static fromObject(object: { [k: string]: any }): dcnet.pb.GetAIProxyUsageFromPeerRequest;
+
+            /**
+             * Creates a plain object from a GetAIProxyUsageFromPeerRequest message. Also converts values to other types if specified.
+             * @param message GetAIProxyUsageFromPeerRequest
+             * @param [options] Conversion options
+             * @returns Plain object
+             */
+            public static toObject(message: dcnet.pb.GetAIProxyUsageFromPeerRequest, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+            /**
+             * Converts this GetAIProxyUsageFromPeerRequest to JSON.
+             * @returns JSON object
+             */
+            public toJSON(): { [k: string]: any };
+
+            /**
+             * Gets the default type url for GetAIProxyUsageFromPeerRequest
+             * @param [typeUrlPrefix] your custom typeUrlPrefix(default "type.googleapis.com")
+             * @returns The default type url
+             */
+            public static getTypeUrl(typeUrlPrefix?: string): string;
+        }
+
+        /** Properties of a GetAIProxyUsageFromPeerReply. */
+        interface IGetAIProxyUsageFromPeerReply {
+
+            /** GetAIProxyUsageFromPeerReply flag */
+            flag?: (number|null);
+
+            /** GetAIProxyUsageFromPeerReply usedStats */
+            usedStats?: (Uint8Array|null);
+        }
+
+        /** Represents a GetAIProxyUsageFromPeerReply. */
+        class GetAIProxyUsageFromPeerReply implements IGetAIProxyUsageFromPeerReply {
+
+            /**
+             * Constructs a new GetAIProxyUsageFromPeerReply.
+             * @param [properties] Properties to set
+             */
+            constructor(properties?: dcnet.pb.IGetAIProxyUsageFromPeerReply);
+
+            /** GetAIProxyUsageFromPeerReply flag. */
+            public flag: number;
+
+            /** GetAIProxyUsageFromPeerReply usedStats. */
+            public usedStats: Uint8Array;
+
+            /**
+             * Creates a new GetAIProxyUsageFromPeerReply instance using the specified properties.
+             * @param [properties] Properties to set
+             * @returns GetAIProxyUsageFromPeerReply instance
+             */
+            public static create(properties?: dcnet.pb.IGetAIProxyUsageFromPeerReply): dcnet.pb.GetAIProxyUsageFromPeerReply;
+
+            /**
+             * Encodes the specified GetAIProxyUsageFromPeerReply message. Does not implicitly {@link dcnet.pb.GetAIProxyUsageFromPeerReply.verify|verify} messages.
+             * @param message GetAIProxyUsageFromPeerReply message or plain object to encode
+             * @param [writer] Writer to encode to
+             * @returns Writer
+             */
+            public static encode(message: dcnet.pb.IGetAIProxyUsageFromPeerReply, writer?: $protobuf.Writer): $protobuf.Writer;
+
+            /**
+             * Encodes the specified GetAIProxyUsageFromPeerReply message, length delimited. Does not implicitly {@link dcnet.pb.GetAIProxyUsageFromPeerReply.verify|verify} messages.
+             * @param message GetAIProxyUsageFromPeerReply message or plain object to encode
+             * @param [writer] Writer to encode to
+             * @returns Writer
+             */
+            public static encodeDelimited(message: dcnet.pb.IGetAIProxyUsageFromPeerReply, writer?: $protobuf.Writer): $protobuf.Writer;
+
+            /**
+             * Decodes a GetAIProxyUsageFromPeerReply message from the specified reader or buffer.
+             * @param reader Reader or buffer to decode from
+             * @param [length] Message length if known beforehand
+             * @returns GetAIProxyUsageFromPeerReply
+             * @throws {Error} If the payload is not a reader or valid buffer
+             * @throws {$protobuf.util.ProtocolError} If required fields are missing
+             */
+            public static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): dcnet.pb.GetAIProxyUsageFromPeerReply;
+
+            /**
+             * Decodes a GetAIProxyUsageFromPeerReply message from the specified reader or buffer, length delimited.
+             * @param reader Reader or buffer to decode from
+             * @returns GetAIProxyUsageFromPeerReply
+             * @throws {Error} If the payload is not a reader or valid buffer
+             * @throws {$protobuf.util.ProtocolError} If required fields are missing
+             */
+            public static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): dcnet.pb.GetAIProxyUsageFromPeerReply;
+
+            /**
+             * Verifies a GetAIProxyUsageFromPeerReply message.
+             * @param message Plain object to verify
+             * @returns `null` if valid, otherwise the reason why it is not
+             */
+            public static verify(message: { [k: string]: any }): (string|null);
+
+            /**
+             * Creates a GetAIProxyUsageFromPeerReply message from a plain object. Also converts values to their respective internal types.
+             * @param object Plain object
+             * @returns GetAIProxyUsageFromPeerReply
+             */
+            public static fromObject(object: { [k: string]: any }): dcnet.pb.GetAIProxyUsageFromPeerReply;
+
+            /**
+             * Creates a plain object from a GetAIProxyUsageFromPeerReply message. Also converts values to other types if specified.
+             * @param message GetAIProxyUsageFromPeerReply
+             * @param [options] Conversion options
+             * @returns Plain object
+             */
+            public static toObject(message: dcnet.pb.GetAIProxyUsageFromPeerReply, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+            /**
+             * Converts this GetAIProxyUsageFromPeerReply to JSON.
+             * @returns JSON object
+             */
+            public toJSON(): { [k: string]: any };
+
+            /**
+             * Gets the default type url for GetAIProxyUsageFromPeerReply
+             * @param [typeUrlPrefix] your custom typeUrlPrefix(default "type.googleapis.com")
+             * @returns The default type url
+             */
+            public static getTypeUrl(typeUrlPrefix?: string): string;
+        }
+
         /** Properties of a GetAIProxyConfigRequest. */
         interface IGetAIProxyConfigRequest {
 
@@ -19414,6 +19850,12 @@ export namespace dcnet {
 
             /** GetAIProxyConfigReply configData */
             configData?: (Uint8Array|null);
+
+            /** GetAIProxyConfigReply userCount */
+            userCount?: (number|Long|null);
+
+            /** GetAIProxyConfigReply nextSeekKey */
+            nextSeekKey?: (Uint8Array|null);
         }
 
         /** Represents a GetAIProxyConfigReply. */
@@ -19436,6 +19878,12 @@ export namespace dcnet {
 
             /** GetAIProxyConfigReply configData. */
             public configData: Uint8Array;
+
+            /** GetAIProxyConfigReply userCount. */
+            public userCount: (number|Long);
+
+            /** GetAIProxyConfigReply nextSeekKey. */
+            public nextSeekKey: Uint8Array;
 
             /**
              * Creates a new GetAIProxyConfigReply instance using the specified properties.
@@ -22742,6 +23190,20 @@ export namespace dcnet {
             public getThemeAuthList(request: dcnet.pb.IGetThemeAuthListRequest): Promise<dcnet.pb.GetThemeAuthListReply>;
 
             /**
+             * Calls GetAuthListUserCount.
+             * @param request GetAuthListUserCountRequest message or plain object
+             * @param callback Node-style callback called with the error, if any, and GetAuthListUserCountReply
+             */
+            public getAuthListUserCount(request: dcnet.pb.IGetAuthListUserCountRequest, callback: dcnet.pb.Service.GetAuthListUserCountCallback): void;
+
+            /**
+             * Calls GetAuthListUserCount.
+             * @param request GetAuthListUserCountRequest message or plain object
+             * @returns Promise
+             */
+            public getAuthListUserCount(request: dcnet.pb.IGetAuthListUserCountRequest): Promise<dcnet.pb.GetAuthListUserCountReply>;
+
+            /**
              * Calls GetUserOwnAuthInfo.
              * @param request GetUserOwnAuthInfoRequest message or plain object
              * @param callback Node-style callback called with the error, if any, and GetUserOwnAuthInfoReply
@@ -23106,6 +23568,20 @@ export namespace dcnet {
             public getAIProxyConfigFromPeer(request: dcnet.pb.IGetAIProxyConfigFromPeerRequest): Promise<dcnet.pb.GetAIProxyConfigFromPeerReply>;
 
             /**
+             * Calls GetAIProxyUsageFromPeer.
+             * @param request GetAIProxyUsageFromPeerRequest message or plain object
+             * @param callback Node-style callback called with the error, if any, and GetAIProxyUsageFromPeerReply
+             */
+            public getAIProxyUsageFromPeer(request: dcnet.pb.IGetAIProxyUsageFromPeerRequest, callback: dcnet.pb.Service.GetAIProxyUsageFromPeerCallback): void;
+
+            /**
+             * Calls GetAIProxyUsageFromPeer.
+             * @param request GetAIProxyUsageFromPeerRequest message or plain object
+             * @returns Promise
+             */
+            public getAIProxyUsageFromPeer(request: dcnet.pb.IGetAIProxyUsageFromPeerRequest): Promise<dcnet.pb.GetAIProxyUsageFromPeerReply>;
+
+            /**
              * Calls GetAIProxyConfig.
              * @param request GetAIProxyConfigRequest message or plain object
              * @param callback Node-style callback called with the error, if any, and GetAIProxyConfigReply
@@ -23132,6 +23608,20 @@ export namespace dcnet {
              * @returns Promise
              */
             public doAIProxyCall(request: dcnet.pb.IDoAIProxyCallRequest): Promise<dcnet.pb.DoAIProxyCallReply>;
+
+            /**
+             * Calls GetUserOwnAIProxyUsage.
+             * @param request GetUserOwnAIProxyAuthRequest message or plain object
+             * @param callback Node-style callback called with the error, if any, and GetUserOwnAIProxyAuthReply
+             */
+            public getUserOwnAIProxyUsage(request: dcnet.pb.IGetUserOwnAIProxyAuthRequest, callback: dcnet.pb.Service.GetUserOwnAIProxyUsageCallback): void;
+
+            /**
+             * Calls GetUserOwnAIProxyUsage.
+             * @param request GetUserOwnAIProxyAuthRequest message or plain object
+             * @returns Promise
+             */
+            public getUserOwnAIProxyUsage(request: dcnet.pb.IGetUserOwnAIProxyAuthRequest): Promise<dcnet.pb.GetUserOwnAIProxyAuthReply>;
 
             /**
              * Calls CreateAIProxyCallTask.
@@ -23690,6 +24180,13 @@ export namespace dcnet {
             type GetThemeAuthListCallback = (error: (Error|null), response?: dcnet.pb.GetThemeAuthListReply) => void;
 
             /**
+             * Callback as used by {@link dcnet.pb.Service#getAuthListUserCount}.
+             * @param error Error, if any
+             * @param [response] GetAuthListUserCountReply
+             */
+            type GetAuthListUserCountCallback = (error: (Error|null), response?: dcnet.pb.GetAuthListUserCountReply) => void;
+
+            /**
              * Callback as used by {@link dcnet.pb.Service#getUserOwnAuthInfo}.
              * @param error Error, if any
              * @param [response] GetUserOwnAuthInfoReply
@@ -23872,6 +24369,13 @@ export namespace dcnet {
             type GetAIProxyConfigFromPeerCallback = (error: (Error|null), response?: dcnet.pb.GetAIProxyConfigFromPeerReply) => void;
 
             /**
+             * Callback as used by {@link dcnet.pb.Service#getAIProxyUsageFromPeer}.
+             * @param error Error, if any
+             * @param [response] GetAIProxyUsageFromPeerReply
+             */
+            type GetAIProxyUsageFromPeerCallback = (error: (Error|null), response?: dcnet.pb.GetAIProxyUsageFromPeerReply) => void;
+
+            /**
              * Callback as used by {@link dcnet.pb.Service#getAIProxyConfig}.
              * @param error Error, if any
              * @param [response] GetAIProxyConfigReply
@@ -23884,6 +24388,13 @@ export namespace dcnet {
              * @param [response] DoAIProxyCallReply
              */
             type DoAIProxyCallCallback = (error: (Error|null), response?: dcnet.pb.DoAIProxyCallReply) => void;
+
+            /**
+             * Callback as used by {@link dcnet.pb.Service#getUserOwnAIProxyUsage}.
+             * @param error Error, if any
+             * @param [response] GetUserOwnAIProxyAuthReply
+             */
+            type GetUserOwnAIProxyUsageCallback = (error: (Error|null), response?: dcnet.pb.GetUserOwnAIProxyAuthReply) => void;
 
             /**
              * Callback as used by {@link dcnet.pb.Service#createAIProxyCallTask}.
