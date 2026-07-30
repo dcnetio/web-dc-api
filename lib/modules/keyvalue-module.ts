@@ -84,6 +84,37 @@ export class KeyValueModule implements DCModule, IKeyValueOperations {
     }
   }
 
+  /**
+   * 创建共享型存储主题(同一个 key 全局只保留唯一最新值)
+   * 内部自动把主题名规范化为 keyvalue_shared_ 前缀，其余行为与 createStore 一致
+   * @param appId 应用ID
+   * @param theme 主题名称(无需手动加 shared_ 前缀)
+   * @param space 空间大小
+   * @param type 主题类型
+   * @returns 创建结果
+   */
+  async createSharedStore(
+    appId: string,
+    theme: string,
+    space: number,
+    type: KeyValueStoreType
+  ): Promise<[KeyValueDB|null, Error | null]> {
+    const err = this.assertInitialized();
+    if (err) {
+      return [null, err];
+    }
+    try {
+      return await this.keyValueManager.createSharedStore(
+        appId,
+        theme,
+        space,
+        type
+      );
+    } catch (error) {
+      return [null, error instanceof Error ? error : new Error(String(error))];
+    }
+  }
+
   
   async getStore(
     appId: string,
@@ -464,9 +495,12 @@ export class KeyValueModule implements DCModule, IKeyValueOperations {
     const seekKey = options.seekKey || "";
     const direction = options.direction || Direction.Forward;
     const offset = options.offset || 0;
-    let indexValueStr = indexValue;
-    if( options.type === "number" ){ //
-      indexValueStr = padPositiveInt20(indexValue);
+    // indexValue 为 null/undefined/空串时表示「不限定具体值」（排行榜场景：按数值索引取前 N 名），
+    // 此时不能做数值补零，直接透传空串，由底层按 direction/seekKey 排序返回。
+    // 仅当传入了具体数值时才对其补零，保证与设置索引时的字典序排序一致。
+    let indexValueStr = indexValue == null ? "" : indexValue;
+    if( options.type === "number" && indexValueStr !== "" ){
+      indexValueStr = padPositiveInt20(indexValueStr);
     }
     try {
       return await kvdb.getWithIndex(indexKey, indexValueStr, limit,seekKey, direction,offset,  vaccount);
@@ -539,6 +573,32 @@ export class KeyValueModule implements DCModule, IKeyValueOperations {
     }
     try {
       return await this.keyValueManager.getAuthListUserCount(
+        kvdb.getAppId(),
+        kvdb.getAuthor(),
+        kvdb.getName(),
+        vaccount
+      );
+    } catch (error) {
+      return [null, error instanceof Error ? error : new Error(String(error))];
+    }
+  }
+
+  /**
+   * 获取keyvalue数据库的记录总条数
+   * @param kvdb keyvalue数据库实例
+   * @param vaccount 可选的虚拟账户
+   * @returns [记录总条数, 错误信息]
+   */
+  async getRecordCount(
+    kvdb: KeyValueDB,
+    vaccount?: string
+  ): Promise<[number | null, Error | null]> {
+    const err = this.assertInitialized();
+    if (err) {
+      return [null, err];
+    }
+    try {
+      return await this.keyValueManager.getKeyValueRecordCount(
         kvdb.getAppId(),
         kvdb.getAuthor(),
         kvdb.getName(),

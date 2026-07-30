@@ -93,11 +93,11 @@ async addUserOffChainOpTimes(
    * @param openFlag 开放标志
    * @param commentSpace 评论空间大小
    */
-  async addThemeObj(theme: string, openFlag: number, commentSpace?: number): Promise<[number | null, Error | null]> {
+  async addThemeObj(theme: string, openFlag: number, commentSpace?: number, appId?: string): Promise<[number | null, Error | null]> {
     try {
       this.assertInitialized();
       const res = await this.commentManager.addThemeObj(
-        this.context.appInfo?.appId || "",
+        appId || this.context.appInfo?.appId || "",
         theme,
         openFlag,
         commentSpace || 50 * 1024 * 1024 // 50M
@@ -173,14 +173,15 @@ async addUserOffChainOpTimes(
     commentType: number,
     comment: string,
     openFlag?: number,
-    refercommentkey?: string
+    refercommentkey?: string,
+    appId?: string
   ): Promise<[string | null, Error | null]> {
    
     
     try {
        this.assertInitialized();
       const res = await this.commentManager.publishCommentToTheme(
-        this.context.appInfo?.appId || "",
+        appId || this.context.appInfo?.appId || "",
         theme,
         themeAuthor,
         commentType,
@@ -225,6 +226,36 @@ async addUserOffChainOpTimes(
       return res;
     } catch (error) {
       logger.error(`删除评论 ${commentKey} 失败:`, error);
+      return [null, error as Error];
+    }
+  }
+  
+  /**
+   * 将某条评论精选公开(仅评论对象/主题的拥有者可调用)
+   * @param theme 主题
+   * @param themeAuthor 主题作者
+   * @param commentKey 评论键
+   */
+  async setObjCommentPublic(
+    theme: string,
+    themeAuthor: string,
+    commentKey: string,
+    appId?: string
+  ): Promise<[number | null, Error | null]> {
+    try {
+      this.assertInitialized();
+      const res = await this.commentManager.setObjCommentPublic(
+        appId || this.context.appInfo?.appId || "",
+        theme,
+        themeAuthor,
+        commentKey
+      );
+      if (!res[1]) {
+        logger.info(`精选公开评论 ${commentKey} 成功`);
+      }
+      return res;
+    } catch (error) {
+      logger.error(`精选公开评论 ${commentKey} 失败:`, error);
       return [null, error as Error];
     }
   }
@@ -286,14 +317,15 @@ async addUserOffChainOpTimes(
     direction?: number,
     offset?: number,
     limit?: number,
-    seekKey?: string
+    seekKey?: string,
+    appId?: string
   ): Promise<[ThemeComment[] | null, Error | null]> {
     
     
     try {
       this.assertInitialized();
       const res = await this.commentManager.getThemeComments(
-        this.context.appInfo?.appId || "",
+        appId || this.context.appInfo?.appId || "",
         theme,
         themeAuthor,
         startHeight || 0,

@@ -11,6 +11,7 @@ import type {
   Account,
   AccountInfo,
   EIP712SignReqMessage,
+  RawDigestSignReqMessage,
   SendMessage,
   SignReqMessage,
   SignResponseMessage,
@@ -20,7 +21,8 @@ const appOrigin = typeof window !== "undefined" ? window.location.origin : ""; /
 const appUrl = typeof window !== "undefined" ? window.location.href : "";
 
 const localStorageKey_dcwallet_opener = "dcwallet_opener";
-const timeout = 30000;
+const timeout = 3000;
+const walletConnectTimeout = 300000;
 // 错误定义
 export class WalletError extends Error {
   constructor(message: string) {
@@ -37,8 +39,34 @@ export class WalletManager {
   private walletIframeId: string = "dcWalletIframeId";
   private channelPort2: MessagePort | null = null;
   private iframeLoaded = false;
+  private walletIframeLoadPromise: Promise<boolean> | null = null;
+  private openConnectPromise: Promise<Account> | null = null;
+  private messageListener: ((event: MessageEvent) => void) | null = null;
   constructor(context: DCContext) {
     this.context = context;
+  }
+
+  private getWalletPageUrl(): string {
+    const pageUrl = new URL(`${walletUrl.replace(/\/$/, "")}/home`);
+    pageUrl.searchParams.set("origin", appOrigin);
+
+    const theme =
+      typeof globalThis !== "undefined"
+        ? (globalThis as { dc_wallet_theme?: unknown }).dc_wallet_theme
+        : undefined;
+    if (theme === "light" || theme === "dark") {
+      pageUrl.searchParams.set("dc_wallet_theme", theme);
+    }
+
+    const themeColor = this.context.appInfo.themeColor;
+    if (
+      typeof themeColor === "string" &&
+      /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(themeColor)
+    ) {
+      pageUrl.searchParams.set("themeColor", themeColor);
+    }
+
+    return pageUrl.toString();
   }
 
   async init(): Promise<boolean> {
@@ -53,7 +81,11 @@ export class WalletManager {
 
     const that = this;
 
-    if (walletIframeOpenFlag || appOrigin.indexOf(walletOrigin) === -1) {
+    const needsBridgeIframe =
+      walletIframeOpenFlag &&
+      appOrigin.indexOf(walletOrigin) === -1 &&
+      (!document.getElementById(that.iframeId) || !that.iframeLoaded);
+    if (needsBridgeIframe) {
       return new Promise(async (resolve, reject) => {
         // html添加iframe标签，id是dcWalletIframe
         const startTime = Date.now();
@@ -65,13 +97,15 @@ export class WalletManager {
           iframe = document.createElement("iframe");
           iframe.id = that.iframeId;
         }
+        // This hidden iframe only initializes the wallet message channel. It must
+        // never be able to trigger a camera or microphone permission prompt.
+        iframe.allow = "camera 'none'; microphone 'none'";
         // (iframe as any).credentialless = true; // iframe和父窗口不可传递cookies等凭证，符合安全规则
         iframe.style.width = "1px";
         iframe.style.height = "1px";
-        if (typeof window !== "undefined") {
-          window.addEventListener("message", (event) => {
-            that.listenFromWallet(event);
-          });
+        if (typeof window !== "undefined" && !this.messageListener) {
+          this.messageListener = (event) => that.listenFromWallet(event);
+          window.addEventListener("message", this.messageListener);
         }
         const iframeLoaded = that.iframeLoaded;
         if (!iframeLoaded) {
@@ -82,6 +116,15 @@ export class WalletManager {
               that.iframeLoaded = true;
             }
             resolve(bool);
+          };
+          iframe.onerror = () => {
+            const error = new WalletError(
+              "钱包初始化页面加载失败，请检查网络后重试",
+            );
+            console.warn(error.message);
+            iframe.remove();
+            this.reportWalletFailure(error.message);
+            resolve(false);
           };
           iframe.src = `${walletUrl}/iframe?parentOrigin=${appOrigin}`;
           document.body.appendChild(iframe);
@@ -108,6 +151,7 @@ export class WalletManager {
           appIcon: this.context.appInfo.appIcon,
           appVersion: this.context.appInfo.appVersion,
           appUrl: appUrl,
+          themeColor: this.context.appInfo.themeColor,
         },
       };
       that
@@ -240,28 +284,90 @@ export class WalletManager {
   };
 
   // 打开钱包iframe窗口
-  async openWalletIframe(): Promise<boolean> {
-    return new Promise((resolve, reject) => {
-      const walletIframe = document.getElementById(
-        this.walletIframeId,
-      ) as HTMLIFrameElement;
-      if (walletIframe) {
-        resolve(true);
-        return;
+  async openWalletIframe(pageUrl?: string): Promise<boolean> {
+    const walletPageUrl = pageUrl || this.getWalletPageUrl();
+    const walletIframe = document.getElementById(
+      this.walletIframeId,
+    ) as HTMLIFrameElement;
+    if (walletIframe) {
+      if (walletIframe.src === walletPageUrl) {
+        return true;
       }
+      if (this.walletIframeLoadPromise) {
+        return this.walletIframeLoadPromise;
+      }
+
+      this.walletIframeLoadPromise = new Promise((resolve) => {
+        let settled = false;
+        let loadTimeout: ReturnType<typeof setTimeout> | undefined;
+        const settle = (result: boolean) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          if (loadTimeout) {
+            clearTimeout(loadTimeout);
+          }
+          this.walletIframeLoadPromise = null;
+          resolve(result);
+        };
+        walletIframe.onload = () => settle(true);
+        walletIframe.onerror = () => {
+          this.reportWalletFailure("钱包页面加载失败，请检查网络后重试");
+          settle(false);
+        };
+        loadTimeout = setTimeout(() => {
+          if (settled) {
+            return;
+          }
+          this.reportWalletFailure("钱包页面加载超时，请检查网络后重试");
+          settle(false);
+        }, 15000);
+        walletIframe.src = walletPageUrl;
+      });
+      return this.walletIframeLoadPromise;
+    }
+    if (this.walletIframeLoadPromise) {
+      return this.walletIframeLoadPromise;
+    }
+
+    this.walletIframeLoadPromise = new Promise((resolve) => {
+      let settled = false;
+      let loadTimeout: ReturnType<typeof setTimeout> | undefined;
+      const settle = (result: boolean) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (loadTimeout) {
+          clearTimeout(loadTimeout);
+        }
+        this.walletIframeLoadPromise = null;
+        resolve(result);
+      };
       // html添加iframe标签，id是dcWalletIframe
       const iframe = document.createElement("iframe");
       iframe.id = this.walletIframeId;
-      iframe.src = `${walletUrl}/home?origin=${appOrigin}`;
-      (iframe as any).credentialless = true; // iframe和父窗口不可传递cookies等凭证，符合安全规则
 
       iframe.onload = async () => {
         console.log("debug================onload", new Date());
+        settle(true);
       };
       iframe.onerror = (error) => {
         console.warn("openWallet error", error);
-        resolve(false);
+        iframe.remove();
+        this.reportWalletFailure("钱包页面加载失败，请检查网络后重试");
+        settle(false);
       };
+      loadTimeout = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+        iframe.remove();
+        this.reportWalletFailure("钱包页面加载超时，请检查网络后重试");
+        settle(false);
+      }, 15000);
+      iframe.src = walletPageUrl;
       iframe.allow =
         "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture;publickey-credentials-create; publickey-credentials-get";
 
@@ -286,8 +392,8 @@ export class WalletManager {
         `;
       iframe.allowFullscreen = true;
       document.body.appendChild(iframe);
-      resolve(true);
     });
+    return this.walletIframeLoadPromise;
   }
 
   async removeWalletIframe() {
@@ -299,41 +405,111 @@ export class WalletManager {
     }
   }
 
+  /**
+   * 打开钱包页面并延迟发送消息（等待 wallet-web JS 初始化）
+   * @returns 是否成功打开钱包页面
+   */
+  private async openWalletAndSend(msg: any): Promise<boolean> {
+    if (isIframeOpen()) {
+      const ok = await this.openWalletIframe(this.getWalletPageUrl());
+      if (!ok) return false;
+    } else {
+      this.walletWindow = window.open(
+        this.getWalletPageUrl(),
+        walletWindowName,
+      );
+      if (!this.walletWindow) return false;
+    }
+
+    // 等待 wallet-web JS 监听器就绪后再发送
+    await new Promise<void>((resolve) =>
+      setTimeout(resolve, isIframeOpen() ? 100 : 200),
+    );
+
+    if (isIframeOpen()) {
+      const iframe = document.getElementById(
+        this.walletIframeId,
+      ) as HTMLIFrameElement;
+      iframe?.contentWindow?.postMessage(msg, walletOrigin);
+    } else if (this.walletWindow) {
+      this.walletWindow.postMessage(msg, walletOrigin);
+    }
+    return true;
+  }
+
+  /**
+   * 初始化 iframe 通道并打开钱包页面（connect / signMessage / signEIP712Message 共用）
+   * @returns null 表示成功，否则返回错误
+   */
+  private async openWalletForChannel(): Promise<WalletError | null> {
+    try {
+      await this.initCommChannel();
+    } catch (error) {
+      return error instanceof WalletError
+        ? error
+        : new WalletError(String(error));
+    }
+
+    if (isIframeOpen()) {
+      const ok = await this.openWalletIframe();
+      if (!ok) {
+        this.channelPort2 = null;
+        return new WalletError("openWalletIframe error");
+      }
+    } else {
+      this.walletWindow = window.open(
+        this.getWalletPageUrl(),
+        walletWindowName,
+      );
+      if (!this.walletWindow) {
+        this.channelPort2 = null;
+        const err = new WalletError("钱包窗口被浏览器拦截，请允许弹窗后重试");
+        this.reportWalletFailure(err.message);
+        return err;
+      }
+    }
+    return null;
+  }
+
   async openConnect(
     accountInfo: AccountInfo = {} as AccountInfo,
   ): Promise<Account> {
+    if (this.openConnectPromise) {
+      return this.openConnectPromise;
+    }
+
+    const connectPromise = this.openConnectInternal(accountInfo);
+    this.openConnectPromise = connectPromise;
+    try {
+      return await connectPromise;
+    } finally {
+      if (this.openConnectPromise === connectPromise) {
+        this.openConnectPromise = null;
+      }
+    }
+  }
+
+  private async openConnectInternal(
+    accountInfo: AccountInfo = {} as AccountInfo,
+  ): Promise<Account> {
     return new Promise(async (resolve, reject) => {
-      try {
-        await this.initCommChannel();
-      } catch (error) {
-        reject(error);
+      const err = await this.openWalletForChannel();
+      if (err) {
+        reject(err);
         return;
       }
-      if (isIframeOpen()) {
-        // 微信窗口
-        const bool = await this.openWalletIframe();
-        if (!bool) {
-          console.warn("openWalletIframe error");
-          reject(new WalletError("openWalletIframe error"));
-          return;
-        }
-      } else {
-        // 普通窗口
-        const urlWithOrigin = walletUrl + "/home?origin=" + appOrigin;
-        this.walletWindow = window.open(urlWithOrigin, walletWindowName);
-      }
-      // this.waitForWalletLoaded(this.walletWindow, timeout).then((flag) => {
-      //   if (flag) {
+
       const message = {
         type: "connect",
         data: {
           origin: appOrigin,
           accountInfo: accountInfo || {},
           shouldReturnUserInfo: shouldReturnUserInfo || false,
-          attach: "", // 附加参数，以后可以用来传递一些参数
+          attach: "",
+          themeColor: this.context.appInfo.themeColor,
         },
       };
-      this.sendMessageToIframe(message, 600000)
+      this.sendMessageToIframe(message, walletConnectTimeout)
         .then((response) => {
           if (!response || !response.data || !response.data.data) {
             console.warn("openConnect response is null");
@@ -342,19 +518,83 @@ export class WalletManager {
           }
           const data = response.data?.data;
           const messageData = data.message;
-          if (data.success === false || !messageData.appAccount) {
+          if (data.success === false) {
+            reject(
+              new WalletError(this.getWalletErrorMessage(data, "钱包连接失败")),
+            );
+            return;
+          }
+          if (!messageData?.appAccount) {
             console.warn("openConnect error", message);
+            this.channelPort2 = null;
             reject(new WalletError("openConnect appAccount is null"));
             return;
           }
+          this.channelPort2 = null;
           resolve(messageData);
         })
         .catch((error) => {
           console.warn("openConnect error", error);
-          reject(new WalletError("openConnect error"));
+          this.channelPort2 = null;
+          reject(
+            error instanceof WalletError
+              ? error
+              : new WalletError("openConnect error"),
+          );
         });
       //     }
       // });
+    });
+  }
+
+  // 打开钱包页面进行存储套餐续订
+  async openStoragePurchase(): Promise<boolean> {
+    return new Promise(async (resolve) => {
+      const opened = await this.openWalletAndSend({
+        type: "renewStorage",
+        origin: appOrigin,
+        data: {
+          appId: this.context.appInfo.appId,
+          appName: this.context.appInfo.appName,
+          appIcon: this.context.appInfo.appIcon,
+          appVersion: this.context.appInfo.appVersion,
+          appUrl: appUrl,
+          themeColor: this.context.appInfo.themeColor,
+        },
+      });
+      if (!opened) {
+        resolve(false);
+        return;
+      }
+
+      let settled = false;
+
+      const cleanup = () => {
+        settled = true;
+        clearTimeout(timeoutId);
+        window.removeEventListener("message", handler);
+      };
+
+      const handler = (event: MessageEvent) => {
+        if (event.origin !== walletOrigin) return;
+        const msg = event.data;
+        if (msg?.type === "renewStorageResult") {
+          cleanup();
+          if (isIframeOpen()) {
+            this.removeWalletIframe();
+          }
+          resolve(msg?.data?.success === true);
+        }
+      };
+
+      const timeoutId = setTimeout(() => {
+        if (!settled) {
+          cleanup();
+          resolve(false);
+        }
+      }, walletConnectTimeout);
+
+      window.addEventListener("message", handler);
     });
   }
 
@@ -370,23 +610,36 @@ export class WalletManager {
       const message = {
         type: "getLoginInfo",
       };
-      this.sendMessageToIframe(message, 10000, false)
+      this.sendMessageToIframe(message, 10000)
         .then((response) => {
           if (!response || !response.data || !response.data.data) {
             console.warn("getLoginInfo response is null");
+            this.channelPort2 = null;
             reject(new WalletError("getLoginInfo response is null"));
             return;
           }
           const data = response.data?.data;
           const messageData: Account = data.message;
-          if (data.success === false || !messageData) {
+          if (data.success === false) {
+            this.channelPort2 = null;
+            reject(
+              new WalletError(
+                this.getWalletErrorMessage(data, "获取钱包登录信息失败"),
+              ),
+            );
+            return;
+          }
+          if (!messageData) {
+            this.channelPort2 = null;
             reject(new WalletError("getLoginInfo messageData is null"));
             return;
           }
+          this.channelPort2 = null;
           resolve(messageData);
         })
         .catch((error) => {
           console.warn("getLoginInfo error", error);
+          this.channelPort2 = null;
           reject(error);
           return;
         });
@@ -417,7 +670,9 @@ export class WalletManager {
           const messageData = data.message;
           if (data.success === false) {
             console.warn("exitLogin error", message);
-            reject(new WalletError("exitLogin messageData is null"));
+            reject(
+              new WalletError(this.getWalletErrorMessage(data, "退出钱包失败")),
+            );
             return;
           }
           resolve(messageData);
@@ -452,7 +707,13 @@ export class WalletManager {
           }
           const data = response.data?.data;
           const messageData = data.message;
-          if (data.success === false || !messageData) {
+          if (data.success === false) {
+            reject(
+              new WalletError(this.getWalletErrorMessage(data, "钱包解密失败")),
+            );
+            return;
+          }
+          if (!messageData) {
             console.warn("decrypt error", message);
             reject(new WalletError("decrypt messageData is null"));
             return;
@@ -489,7 +750,13 @@ export class WalletManager {
           }
           const data = response.data?.data;
           const messageData = data.message;
-          if (data.success === false || !messageData) {
+          if (data.success === false) {
+            reject(
+              new WalletError(this.getWalletErrorMessage(data, "钱包签名失败")),
+            );
+            return;
+          }
+          if (!messageData) {
             console.warn("sign error", message);
             reject(new WalletError("sign messageData is null"));
             return;
@@ -511,28 +778,13 @@ export class WalletManager {
         reject(new WalletError("未连接钱包"));
         return;
       }
-      try {
-        await this.initCommChannel();
-      } catch (error) {
-        reject(error);
+
+      const err = await this.openWalletForChannel();
+      if (err) {
+        reject(err);
         return;
       }
-      if (isIframeOpen()) {
-        // 微信窗口
-        const bool = await this.openWalletIframe();
-        if (!bool) {
-          console.warn("openWalletIframe error");
-          reject(new WalletError("openWalletIframe error"));
-          return;
-        }
-      } else {
-        // 普通窗口
-        const urlWithOrigin = walletUrl + "/home?origin=" + appOrigin;
-        this.walletWindow = window.open(urlWithOrigin, walletWindowName);
-      }
-      // this.waitForWalletLoaded(this.walletWindow, timeout).then((flag) => {
-      //   if (flag) {
-      // 每100ms发送一次消息,直到钱包加载完成
+
       const message = {
         type: "signMessage",
         data,
@@ -541,25 +793,129 @@ export class WalletManager {
         .then((response: MessageEvent | null) => {
           if (!response || !response.data || !response.data.data) {
             console.warn("signMessage response is null");
+            this.channelPort2 = null;
             reject(new WalletError("signMessage response is null"));
             return;
           }
           const data = response.data?.data;
           const messageData = data.message;
-          if (data.success === false || !messageData) {
+          if (data.success === false) {
+            this.channelPort2 = null;
+            reject(
+              new WalletError(this.getWalletErrorMessage(data, "消息签名失败")),
+            );
+            return;
+          }
+          if (!messageData) {
             console.warn("signMessage error", message);
+            this.channelPort2 = null;
             reject(new WalletError("signMessage messageData is null"));
             return;
           }
+          this.channelPort2 = null;
           resolve(messageData);
         })
         .catch((error) => {
           console.warn("signMessage error", error);
+          this.channelPort2 = null;
           reject(error);
         });
       //   }
       // });
     });
+  }
+
+  async signRawDigest(
+    data: RawDigestSignReqMessage,
+  ): Promise<SignResponseMessage | null> {
+    if (!this.context) {
+      throw new WalletError("未连接钱包");
+    }
+    const localWallet = this.getLocalWalletBridge();
+    if (localWallet?.dcWalletSignRawDigest) {
+      const signature = await localWallet.dcWalletSignRawDigest(
+        data.data.digest,
+        data.data.ethAccount,
+      );
+      return { success: true, signature };
+    }
+    if (isIframeOpen()) {
+      await this.initCommChannel();
+      if (!(await this.openWalletIframe())) {
+        throw new WalletError("openWalletIframe error");
+      }
+    } else {
+      await this.openWalletWindowAndInitChannel();
+    }
+
+    const response = await this.sendMessageToIframe(
+      { type: "signRawDigest", data },
+      60000,
+      true,
+      !isIframeOpen(),
+    );
+    const responseData = response?.data?.data;
+    if (!responseData) {
+      throw new WalletError("signRawDigest response is null");
+    }
+    if (responseData.success === false) {
+      throw new WalletError(
+        this.getWalletErrorMessage(responseData, "交易签名失败"),
+      );
+    }
+    if (!responseData.signature) {
+      throw new WalletError("signRawDigest signature is null");
+    }
+    return responseData;
+  }
+
+  async getEvmAccount(): Promise<string> {
+    const localWallet = this.getLocalWalletBridge();
+    if (localWallet?.dcWalletGetEvmAccount) {
+      return localWallet.dcWalletGetEvmAccount();
+    }
+    if (isIframeOpen()) {
+      await this.initCommChannel();
+    } else {
+      await this.openWalletWindowAndInitChannel();
+    }
+    const response = await this.sendMessageToIframe(
+      { type: "getEvmAccount" },
+      10000,
+      true,
+      !isIframeOpen(),
+    );
+    const account = response?.data?.data?.account;
+    if (!/^0x[0-9a-fA-F]{40}$/.test(account || "")) {
+      throw new WalletError("钱包当前账户无效");
+    }
+    return account;
+  }
+
+  private getLocalWalletBridge(): {
+    dcWalletGetEvmAccount?: () => Promise<string>;
+    dcWalletSignRawDigest?: (
+      digest: string,
+      ethAccount: string,
+    ) => Promise<string>;
+  } | null {
+    if (typeof window === "undefined") {
+      return null;
+    }
+    const localWallet = window as unknown as {
+      dcWalletGetEvmAccount?: () => Promise<string>;
+      dcWalletSignRawDigest?: (
+        digest: string,
+        ethAccount: string,
+      ) => Promise<string>;
+    };
+    if (
+      !localWallet.dcWalletGetEvmAccount ||
+      !localWallet.dcWalletSignRawDigest
+    ) {
+      return null;
+    }
+    return localWallet;
   }
 
   // 签名EIP712消息
@@ -572,28 +928,13 @@ export class WalletManager {
         reject(new WalletError("未连接钱包"));
         return;
       }
-      try {
-        await this.initCommChannel();
-      } catch (error) {
-        reject(error);
+
+      const err = await this.openWalletForChannel();
+      if (err) {
+        reject(err);
         return;
       }
-      if (isIframeOpen()) {
-        // 微信窗口
-        const bool = await this.openWalletIframe();
-        if (!bool) {
-          console.warn("openWalletIframe error");
-          reject(new WalletError("openWalletIframe error"));
-          return;
-        }
-      } else {
-        // 普通窗口
-        const urlWithOrigin = walletUrl + "/home?origin=" + appOrigin;
-        this.walletWindow = window.open(urlWithOrigin, walletWindowName);
-      }
-      // this.waitForWalletLoaded(this.walletWindow, timeout).then((flag) => {
-      //   if (flag) {
-      // port1 转移给iframe
+
       const message = {
         type: "signEIP712Message",
         data: data,
@@ -602,20 +943,33 @@ export class WalletManager {
         .then((response) => {
           if (!response || !response.data || !response.data.data) {
             console.warn("signEIP712Message response is null");
+            this.channelPort2 = null;
             reject(new WalletError("signEIP712Message response is null"));
             return;
           }
           const data = response.data?.data;
           const messageData = data.message;
-          if (data.success === false || !messageData) {
+          if (data.success === false) {
+            this.channelPort2 = null;
+            reject(
+              new WalletError(
+                this.getWalletErrorMessage(data, "EIP-712 签名失败"),
+              ),
+            );
+            return;
+          }
+          if (!messageData) {
             console.warn("signEIP712Message error", message);
+            this.channelPort2 = null;
             reject(new WalletError("signEIP712Message messageData is null"));
             return;
           }
+          this.channelPort2 = null;
           resolve(messageData);
         })
         .catch((error) => {
           console.warn("signEIP712Message error", error);
+          this.channelPort2 = null;
           reject(error);
         });
       //   }
@@ -669,6 +1023,7 @@ export class WalletManager {
               }
             }
           }
+          this.channelPort2 = null;
         }
       }
     } catch (error) {
@@ -677,7 +1032,14 @@ export class WalletManager {
   }
 
   private async initCommChannel(): Promise<void> {
-    const iframe = document.getElementById(this.iframeId) as HTMLIFrameElement;
+    let iframe = document.getElementById(this.iframeId) as HTMLIFrameElement;
+    if (!iframe) {
+      const initialized = await this.init();
+      if (!initialized) {
+        throw new WalletError("钱包初始化页面加载失败，请检查网络后重试");
+      }
+      iframe = document.getElementById(this.iframeId) as HTMLIFrameElement;
+    }
     // port1转移给iframe
     if (iframe) {
       const message = {
@@ -703,30 +1065,61 @@ export class WalletManager {
         console.log("initCommChannel success");
       } catch (error) {
         console.warn("initCommChannel error", error);
+        this.reportWalletFailure("钱包初始化超时，请检查网络后重试");
         throw error;
       }
     } else {
-      console.log("iframe不存在");
+      const error = new WalletError("钱包初始化失败，请重新打开登录页面");
+      console.warn(error.message);
+      this.reportWalletFailure(error.message);
+      throw error;
     }
+  }
+
+  private async openWalletWindowAndInitChannel(): Promise<void> {
+    this.walletWindow = window.open(this.getWalletPageUrl(), walletWindowName);
+    if (!this.walletWindow) {
+      const error = new WalletError("钱包窗口被浏览器拦截，请允许弹窗后重试");
+      this.reportWalletFailure(error.message);
+      throw error;
+    }
+    const loaded = await this.waitForWalletLoaded(this.walletWindow, timeout);
+    if (!loaded) {
+      throw new WalletError("钱包页面加载超时，请检查网络后重试");
+    }
+    const messageChannel = new MessageChannel();
+    this.walletWindow.postMessage(
+      { type: "channelPort2", origin: appOrigin },
+      walletOrigin,
+      [messageChannel.port2],
+    );
+    this.channelPort2 = messageChannel.port1;
   }
   // 利用messageChannel通信
   private async sendMessageToIframe(
     message: SendMessage<any>,
     timeout: number,
     removeFlag: boolean = true,
+    preferWalletWindow: boolean = false,
   ): Promise<MessageEvent | null> {
     const iframe = document.getElementById(this.iframeId) as HTMLIFrameElement;
+    const target = preferWalletWindow
+      ? this.walletWindow || iframe?.contentWindow
+      : iframe?.contentWindow || this.walletWindow;
     // port2转移给iframe
-    if (iframe) {
+    if (target) {
       const messageChannel = new MessageChannel();
       // 等待钱包iframe返回,并关闭channel,超时时间timeout
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
+          messageChannel.port1.close();
           if (isIframeOpen() && removeFlag) {
             // 微信窗口
             this.removeWalletIframe();
           }
-          reject(new WalletError("timeout"));
+          const error = new WalletError("钱包通信超时，请检查网络后重试");
+          this.reportWalletFailure(error.message);
+          reject(error);
         }, timeout);
         messageChannel.port1.onmessage = (event) => {
           clearTimeout(timer);
@@ -742,9 +1135,7 @@ export class WalletManager {
           resolve(event);
         };
         try {
-          iframe.contentWindow?.postMessage(message, walletOrigin, [
-            messageChannel.port2,
-          ]);
+          target.postMessage(message, walletOrigin, [messageChannel.port2]);
         } catch (error) {
           console.warn("sendMessageToIframe postMessage error", error);
           clearTimeout(timer);
@@ -753,6 +1144,7 @@ export class WalletManager {
             // 微信窗口
             this.removeWalletIframe();
           }
+          this.reportWalletFailure("钱包通信失败，请检查网络后重试");
           reject(error);
         }
       });
@@ -760,5 +1152,24 @@ export class WalletManager {
       console.log("iframe不存在");
       return null;
     }
+  }
+
+  private reportWalletFailure(message: string): void {
+    if (typeof window === "undefined" || typeof CustomEvent !== "function") {
+      return;
+    }
+    window.dispatchEvent(
+      new CustomEvent("dcwallet:error", { detail: { message } }),
+    );
+  }
+
+  private getWalletErrorMessage(data: any, fallback: string): string {
+    if (typeof data?.message === "string" && data.message) {
+      return data.message;
+    }
+    if (typeof data?.error === "string" && data.error) {
+      return data.error;
+    }
+    return fallback;
   }
 }

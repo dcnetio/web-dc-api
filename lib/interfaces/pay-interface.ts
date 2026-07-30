@@ -1,5 +1,3 @@
-import { pb } from "../proto/pay_server_proto";
-
 /**
  * 支付套餐信息（面向前端消费的统一结构）。
  * 用于套餐列表展示、下单前校验、套餐配置管理等场景。
@@ -81,6 +79,10 @@ export interface IRenewPackageInfo {
    */
   checkReason?: string;
   /**
+   * 被替换的旧套餐ID（修改套餐时使用）。
+   */
+  replacesPkgId?: number;
+  /**
    * 审核时间（服务端返回的时间字符串）。
    */
   checkTime?: string;
@@ -96,6 +98,10 @@ export interface IRenewPackageInfo {
    * 扩展空间大小（通常单位为 GB，具体以业务约定为准）。
    */
   spaceSize?: number;
+  /**
+   * 备注信息
+   */
+  remark?: string;
 }
 
 /**
@@ -118,6 +124,10 @@ export enum PaymentPackageTypeValue {
    * 平台 SVIP 套餐。
    */
   PLATFORM_SVIP = 4,
+  /**
+   * 自由定价套餐。
+   */
+  FLEXIBLE_PRICING = 5,
 }
 
 /**
@@ -125,10 +135,11 @@ export enum PaymentPackageTypeValue {
  * 约束调用方只能使用定义内的合法套餐类型值。
  */
 export type PaymentPackageType =
-  | PaymentPackageTypeValue.SERVICECALL_MEMBER
-  | PaymentPackageTypeValue.APP_PUBLISH
-  | PaymentPackageTypeValue.STORAGE_PURCHASE
-  | PaymentPackageTypeValue.PLATFORM_SVIP;
+  | PaymentPackageTypeValue.SERVICECALL_MEMBER // 模型调用会员套餐
+  | PaymentPackageTypeValue.APP_PUBLISH // 应用发布套餐
+  | PaymentPackageTypeValue.STORAGE_PURCHASE // 存储扩容套餐
+  | PaymentPackageTypeValue.PLATFORM_SVIP // 平台 SVIP 套餐
+  | PaymentPackageTypeValue.FLEXIBLE_PRICING; // 自由定价套餐
 
 /**
  * 应用开发者提交套餐申请/修改时的请求体。
@@ -202,6 +213,10 @@ export interface IPackageApplyRequest {
    * 扩展空间大小（通常用于存储类套餐）。
    */
   spaceSize?: number;
+  /**
+   * 备注信息
+   */
+  remark?: string;
 }
 
 /**
@@ -280,6 +295,10 @@ export interface IPendingGatewayPayment {
    */
   amountCents: number;
   /**
+   * 自由定价套餐使用的价格明细 key。
+   */
+  priceKey?: string;
+  /**
    * 套餐时长（天）。
    */
   durationDays?: number;
@@ -326,6 +345,10 @@ export interface IPaymentOrderRecord {
    * 订单金额（分）。
    */
   amountCents: number;
+  /**
+   * 自由定价套餐使用的价格明细 key。
+   */
+  priceKey?: string;
   /**
    * 支付状态码。
    */
@@ -445,6 +468,18 @@ export interface IPayOperations {
      * 应用ID（可选）。
      */
     dappid?: string;
+    /**
+     * 是否续费订单。
+     */
+    isRenew?: boolean;
+    /**
+     * 续费时指定的原订单 NO（仅续费时有效）。
+     */
+    oldNo?: number;
+    /**
+     * 自由定价套餐金额明细 key（可选）。
+     */
+    priceKey?: string;
   }): Promise<string>;
 
   /**
@@ -470,7 +505,7 @@ export interface IPayOperations {
   listRenewPackages(
     pkgType: PaymentPackageType,
     serviceAppid?: string,
-    scene?: string
+    scene?: string,
   ): Promise<IRenewPackageInfo[]>;
 
   /**
@@ -484,7 +519,7 @@ export interface IPayOperations {
     packageCode: string,
     pkgType: PaymentPackageType,
     serviceAppid?: string,
-    scene?: string
+    scene?: string,
   ): Promise<IRenewPackageInfo>;
 
   /**
@@ -494,8 +529,12 @@ export interface IPayOperations {
    * @param serviceAppid 服务应用 AppID（可选）
    * @param scene 业务场景（可选）
    */
-  getRenewalDays(packageCode: string, targetType: PaymentPackageType, serviceAppid?: string, scene?: string): Promise<number>;
-
+  getRenewalDays(
+    packageCode: string,
+    targetType: PaymentPackageType,
+    serviceAppid?: string,
+    scene?: string,
+  ): Promise<number>;
 
   /**
    * 应用开发者：申请创建/修改支付套餐（提交审核）
@@ -507,7 +546,9 @@ export interface IPayOperations {
    * 应用开发者：查询自己应用下的所有套餐配置列表（含审核状态）
    * @param filter 查询过滤条件
    */
-  getAllPackagesConfig(filter: IPackageConfigFilter): Promise<IPackageConfigListResult>;
+  getAllPackagesConfig(
+    filter: IPackageConfigFilter,
+  ): Promise<IPackageConfigListResult>;
 
   /**
    * 应用开发者：删除自己应用下的支付套餐配置
@@ -567,6 +608,10 @@ export interface IPayOperations {
      * 商户订单号（不传则由服务端生成）。
      */
     outTradeNo?: string;
+    /**
+     * 自由定价套餐金额明细 key（可选）。
+     */
+    priceKey?: string;
     /**
      * 收银台展示标题。
      */

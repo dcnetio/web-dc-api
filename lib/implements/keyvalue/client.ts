@@ -301,9 +301,7 @@ export class KeyValueClient {
           messageBytes,
           30000
         );
-        console.log("SetKeyValue reply", reply);
         const decoded = dcnet.pb.SetKeyValueReply.decode(reply);
-        console.log("SetKeyValue decoded", decoded);
         return [decoded.flag, decoded.timestamp as number];
       }
       console.warn("SetKeyValue error:", error);
@@ -374,6 +372,10 @@ export class KeyValueClient {
         }
         return null;
       }
+      if (error?.message && error.message.indexOf('datastore: key not found') != -1) {
+        // key 不存在，视为无值返回 null（与 decoded.flag != 0 分支语义一致）
+        return null;
+      }
       console.warn("GetValueWithKey error:", error);
       throw error;
     }
@@ -440,6 +442,10 @@ export class KeyValueClient {
         if(decoded.flag == 0) {
           return decoded.keyValues;
         }
+        return null;
+      }
+      if (error?.message && error.message.indexOf('datastore: key not found') != -1) {
+        // keys 全部不存在，视为无值返回 null（与 decoded.flag != 0 分支语义一致）
         return null;
       }
       console.warn("GetValuesWithKeys error:", error);
@@ -518,6 +524,10 @@ export class KeyValueClient {
         }
         return null;
       }
+      if (error?.message && error.message.indexOf('datastore: key not found') != -1) {
+        // 索引无匹配，视为空结果返回 null（与 decoded.flag != 0 分支语义一致）
+        return null;
+      }
       console.warn("GetValuesWithIndex error:", error);
       throw error;
     }
@@ -578,6 +588,65 @@ export class KeyValueClient {
         return [0, new Error("GetAuthListUserCount failed, flag: " + decoded.flag)];
       }
       console.warn("GetAuthListUserCount error:", error);
+      throw error;
+    }
+  }
+
+  async getKeyValueRecordCount(
+    appId: string,
+    themeAuthor: string,
+    theme: string,
+    vaccount?: string
+  ): Promise<[number, Error | null]> {
+    const message = new dcnet.pb.GetKeyValueRecordCountRequest({});
+    message.appId = new TextEncoder().encode(appId);
+    message.themeAuthor = new TextEncoder().encode(themeAuthor);
+    message.theme = new TextEncoder().encode(theme);
+    if (vaccount) {
+      message.vaccount = new TextEncoder().encode(vaccount);
+    }
+    const messageBytes = dcnet.pb.GetKeyValueRecordCountRequest.encode(message).finish();
+    const grpcClient = new Libp2pGrpcClient(
+      this.client.p2pNode,
+      this.client.peerAddr,
+      this.client.token,
+      this.client.protocol
+    );
+    try {
+      const reply = await grpcClient.unaryCall(
+        "/dcnet.pb.Service/GetKeyValueRecordCount",
+        messageBytes,
+        30000
+      );
+      const decoded = dcnet.pb.GetKeyValueRecordCountReply.decode(reply);
+      if (decoded.flag == 0) {
+        return [decoded.count as number, null];
+      }
+      return [0, new Error("GetKeyValueRecordCount failed, flag: " + decoded.flag)];
+    } catch (error: any) {
+      if (error.message.indexOf(Errors.INVALID_TOKEN.message) != -1) {
+        const token = await this.client.GetToken(
+          appId,
+          this.context.getPublicKey().string(),
+          (payload: Uint8Array): Promise<Uint8Array> => {
+            return this.context.sign(payload);
+          }
+        );
+        if (!token) {
+          throw new Error(Errors.INVALID_TOKEN.message);
+        }
+        const reply = await grpcClient.unaryCall(
+          "/dcnet.pb.Service/GetKeyValueRecordCount",
+          messageBytes,
+          30000
+        );
+        const decoded = dcnet.pb.GetKeyValueRecordCountReply.decode(reply);
+        if (decoded.flag == 0) {
+          return [decoded.count as number, null];
+        }
+        return [0, new Error("GetKeyValueRecordCount failed, flag: " + decoded.flag)];
+      }
+      console.warn("GetKeyValueRecordCount error:", error);
       throw error;
     }
   }

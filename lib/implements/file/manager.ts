@@ -6,6 +6,7 @@ import { Errors as GErrors } from "../../common/error";
 
 import {
   compareByteArrays,
+  concatenateUint8Arrays,
   mergeUInt8Arrays,
   sleep,
   uint32ToLittleEndianBytes,
@@ -1321,21 +1322,26 @@ export class FileManager {
     cid: string,
     decryptKey: string,
     peerAddr: string,
+    options?: { signal?: AbortSignal; forceReconnect?: boolean },
   ): Promise<[Uint8Array | null, Error | null]> => {
     try {
-      // 建立链接
+      // 建立链接：连接失败必须快速失败，不能带着未连接状态去拉取
       try {
-        const nodeAddr = await this.dc?.connectToPeerWithAddr(peerAddr);
+        const nodeAddr = await this.dc?.connectToPeerWithAddr(peerAddr, {
+          forceReconnect: options?.forceReconnect,
+        });
         if (!nodeAddr) {
           return [null, Errors.ErrBuildServerConnect];
         }
       } catch (error) {
-        console.warn("Error connecting to peer1:", error);
+        console.warn("Error connecting to build server:", error);
+        return [null, Errors.ErrBuildServerConnect];
       }
       const fileContent = await this.getFileFromDcContent(
         cid,
         decryptKey,
         false,
+        options?.signal,
       );
       return [fileContent, null];
     } catch (error: any) {
@@ -1347,6 +1353,7 @@ export class FileManager {
     cid: string,
     decryptKey: string,
     folderFlag?: boolean,
+    externalSignal?: AbortSignal,
   ): Promise<Uint8Array | null> => {
     try {
       // 1. 验证 dcNodeClient
@@ -1412,6 +1419,17 @@ export class FileManager {
         }, 60000);
       };
 
+      // 外部超时/取消信号联动：外层 abort 时真正中断底层 cat，避免“僵尸拉取”占用连接
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          controller.abort();
+        } else {
+          externalSignal.addEventListener("abort", () => controller.abort(), {
+            once: true,
+          });
+        }
+      }
+
       try {
         resetTimeout();
         // 兼容处理：转换为字符串传入，解决 multiformats/cid 版本不一致导致的 instanceof 检查失败问题
@@ -1430,7 +1448,7 @@ export class FileManager {
       }
 
       let waitBuffer = new Uint8Array(0);
-      let fileContent = new Uint8Array(0);
+      const fileChunks: Uint8Array[] = [];
       let headDealed = false;
 
       const encryptextLen = (3 << 20) + NonceBytes + TagBytes;
@@ -1469,9 +1487,9 @@ export class FileManager {
 
             if (decryptKey) {
               const decrypted = await decryptContent(encryptBuffer, decryptKey);
-              fileContent = mergeUInt8Arrays(fileContent, decrypted) as any;
+              fileChunks.push(decrypted);
             } else {
-              fileContent = mergeUInt8Arrays(fileContent, encryptBuffer) as any;
+              fileChunks.push(encryptBuffer);
             }
           }
         }
@@ -1480,13 +1498,13 @@ export class FileManager {
         if (waitBuffer.length > 0) {
           if (decryptKey) {
             const decrypted = await decryptContent(waitBuffer, decryptKey);
-            fileContent = mergeUInt8Arrays(fileContent, decrypted) as any;
+            fileChunks.push(decrypted);
           } else {
-            fileContent = mergeUInt8Arrays(fileContent, waitBuffer) as any;
+            fileChunks.push(waitBuffer);
           }
         }
 
-        return fileContent;
+        return concatenateUint8Arrays(...fileChunks);
       } finally {
         if (timeoutId) clearTimeout(timeoutId);
         controller.abort();

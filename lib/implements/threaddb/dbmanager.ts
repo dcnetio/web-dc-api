@@ -1274,13 +1274,13 @@ export class DBManager {
     b32Sk: string,
     block: boolean,
     collectionInfos: ICollectionConfig[],
-    fid?: string
+    fid?: string,
+    multiPeersFlag: boolean = true,
   ): Promise<Error | null> {
     try {
       const tID = await this.decodeThreadId(threadid);
       const logKey = await this.getLogKey(tID);
       const lid = peerIdFromPrivateKey(logKey);
-      await this.dc._connectToObjNodes(threadid);
       // await this.addLogToThreadStart(ctx,tID, lid); //移动到首次上报数据这边,避免空log上链
       const sk = SymmetricKey.fromString(b32Sk);
       const rk = SymmetricKey.fromString(b32Rk);
@@ -1313,7 +1313,8 @@ export class DBManager {
       } else {
         //从区块链中获取节点信息,再连接
         const [connectedAddr, peers] = await this.dc._connectToObjNodes(
-          threadid
+          threadid,
+          multiPeersFlag,
         );
         if (!connectedAddr) {
           throw new Error("connect to obj nodes failed");
@@ -1592,10 +1593,13 @@ export class DBManager {
     }
   }
 
-  async refreshDBFromDC(threadId: string): Promise<Error | null> {
+  async refreshDBFromDC(
+    threadId: string,
+    multiPeersFlag: boolean = true,
+  ): Promise<Error | null> {
     try {
       const tId = await this.decodeThreadId(threadId);
-      await this.network.pullThread(tId, 600, { multiPeersFlag: true });
+      await this.network.pullThread(tId, 600, { multiPeersFlag });
       return null;
     } catch (error) {
       return error as Error;
@@ -1983,9 +1987,8 @@ export class DBManager {
         jsonInstance = JSON.stringify(instanceObj);
       }
     } catch (err: any) {
-      console.error(`🚨 Fatal error during database preload: ${err instanceof Error ? err.message : err}`);
-      // JSON解析失败，保持原字符串不变
-      console.warn("Failed to parse instance JSON, keeping original:", err);
+      // JSON 解析失败：实例不是合法 JSON，拒绝写入
+      console.warn("Failed to parse instance JSON:", err);
       throw new Error("Invalid instance JSON format");
     }
     try {
@@ -2086,9 +2089,8 @@ export class DBManager {
           instance = JSON.stringify(instanceObj);
         }
       } catch (err: any) {
-      console.error(`🚨 Fatal error during database preload: ${err instanceof Error ? err.message : err}`);
-        // JSON解析失败，保持原字符串不变
-        console.warn("Failed to parse instance JSON, keeping original:", err);
+        // JSON 解析失败：实例不是合法 JSON，拒绝写入
+        console.warn("Failed to parse instance JSON:", err);
         throw new Error("Invalid instance JSON format");
       }
 
@@ -2363,12 +2365,16 @@ export class DBManager {
         return new TextDecoder().decode(joinedResult);
       }
     } catch (err: any) {
-      console.error(`🚨 Fatal error during database preload: ${err instanceof Error ? err.message : err}`);
-      console.warn(
-        `Failed to find instances: ${
-          err instanceof Error ? err.message : String(err)
-        }`
-      );
+      const msg = err instanceof Error ? err.message : String(err);
+      // 集合/记录首次访问尚不存在(collection/instance/index not found)属正常控制流,
+      // 不打印误导性的 "Fatal error during database preload" 噪音,仍原样抛出保持契约。
+      const benignNotFound =
+        /collection|instance|index/i.test(msg) &&
+        /not found|does not exist/i.test(msg);
+      if (!benignNotFound) {
+        console.error(`🚨 Fatal error during database preload: ${msg}`);
+        console.warn(`Failed to find instances: ${msg}`);
+      }
       throw err;
     }
   }
@@ -2407,12 +2413,14 @@ export class DBManager {
         ? new TextDecoder().decode(result)
         : jsonStringify(result);
     } catch (err: any) {
-      console.error(`🚨 Fatal error during database preload: ${err instanceof Error ? err.message : err}`);
-      console.warn(
-        `Failed to find instance by ID: ${
-          err instanceof Error ? err.message : String(err)
-        }`
-      );
+      const msg = err instanceof Error ? err.message : String(err);
+      // "instance not found" / "ERR_NOT_FOUND" 是正常的“记录不存在”场景（如新用户首次查询），
+      // 并非致命错误：上层 DatabaseModule.findByID 会以 [null, err] 元组形式优雅返回，
+      // 调用方据此返回默认值即可。这里不再打印误导性的“Fatal error”日志，仅原样抛出由上层处理。
+      if (!/instance not found|ERR_NOT_FOUND/i.test(msg)) {
+        console.error(`🚨 Fatal error during database preload: ${msg}`);
+        console.warn(`Failed to find instance by ID: ${msg}`);
+      }
       throw err;
     }
   }

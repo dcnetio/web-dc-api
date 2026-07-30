@@ -160,7 +160,7 @@ export class DatabaseModule implements DCModule, IDatabaseOperations {
       throw new Error("数据库管理器未初始化");
     }
       // 创建数据库
-      const [threadId, err] = await this.context.dbManager. newDB(name, b32Rk, b32Sk, jsonCollections, fid);
+      const [threadId, err] = await this.context.dbManager.newDB(name, b32Rk, b32Sk, jsonCollections, fid);
       if (err) {
         logger.error("创建数据库失败:", err);
         throw err;
@@ -241,7 +241,8 @@ export class DatabaseModule implements DCModule, IDatabaseOperations {
     b32Sk: string,  
     block: boolean,  
     collectionInfos: ICollectionConfig[],
-    fid?: string
+    fid?: string,
+    multiPeersFlag: boolean = true,
   ): Promise<Error|null> {
    
     try {
@@ -262,7 +263,8 @@ export class DatabaseModule implements DCModule, IDatabaseOperations {
         b32Sk,
         block,
         collectionInfos,
-        fid
+        fid,
+        multiPeersFlag,
       );
       
       if (syncErr) {
@@ -334,7 +336,10 @@ export class DatabaseModule implements DCModule, IDatabaseOperations {
    * @param threadid 数据库ID
    * @returns 错误信息或null
    */
-  async refreshDBFromDC(threadid: string, verno?: number): Promise<Error | null> {
+  async refreshDBFromDC(
+    threadid: string,
+    multiPeersFlag: boolean = true,
+  ): Promise<Error | null> {
 
     try {
       this.assertInitialized();
@@ -343,7 +348,7 @@ export class DatabaseModule implements DCModule, IDatabaseOperations {
     if (!this.context.dbManager) {
       throw new Error("数据库管理器未初始化");
     }
-        await this.context.dbManager.refreshDBFromDC(threadid);  
+        await this.context.dbManager.refreshDBFromDC(threadid, multiPeersFlag);
         return null;  
       } catch (error) {  
         logger.error(`刷新数据库 ${threadid} 失败:`, error);  
@@ -654,7 +659,15 @@ async find(threadId: string, collectionName: string, queryString?: string): Prom
       const results =  await this.context.dbManager.find(threadId, collectionName, queryString);
       return [results, null];
     } catch (error) {
-      logger.error(`查询实例失败:`, error);
+      const msg = error instanceof Error ? error.message : String(error);
+      // 集合/记录首次访问尚不存在(collection/instance/index not found)属正常控制流,
+      // 按 [null, err] 元组返回交由调用方处理,不打 error 级噪音日志。
+      if (
+        !(/collection|instance|index/i.test(msg) &&
+          /not found|does not exist/i.test(msg))
+      ) {
+        logger.error(`查询实例失败:`, error);
+      }
       return [null, error instanceof Error ? error : new Error(String(error))];
     }
   }
@@ -681,7 +694,12 @@ async findByID(threadId: string, collectionName: string, instanceID: string): Pr
      const result =  await this.context.dbManager.findByID(threadId, collectionName, instanceID);
       return [result, null];
     } catch (error) {
-      logger.error(`通过ID查询实例失败:`, error);
+      const msg = error instanceof Error ? error.message : String(error);
+      // "instance not found"（记录不存在）是正常控制流（如新用户首次查询），
+      // 按 [null, err] 元组返回交由调用方处理即可，不打印 error 级噪音日志。
+      if (!/instance not found|ERR_NOT_FOUND/i.test(msg)) {
+        logger.error(`通过ID查询实例失败:`, error);
+      }
       return [null, error instanceof Error ? error : new Error(String(error))];
     }
 }

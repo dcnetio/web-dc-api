@@ -58,7 +58,7 @@ import { autoNAT } from "@libp2p/autonat";
 import { dcutr } from "@libp2p/dcutr";
 import { bitswap } from "@helia/block-brokers";
 import { Client } from "./dcapi";
-import { dc_protocol, dial_timeout } from "./define";
+import { dc_protocol, dial_timeout, peer_dial_timeout } from "./define";
 
 const controller = new AbortController();
 const { signal } = controller;
@@ -76,18 +76,36 @@ export class DcUtil {
   // 连接到所有文件存储节点
   _connectToObjNodes = async (
     cid: string,
+    multiPeersFlag: boolean = true,
   ): Promise<[Multiaddr | null, string[] | null]> => {
     const peers = await this.dcChain.getObjNodes(cid);
     if (!peers) {
       return [null, null];
     }
+
+    if (!multiPeersFlag) {
+      let lastError: unknown;
+      for (const peer of peers) {
+        try {
+          return [await this._connectPeers([peer]), peers];
+        } catch (error) {
+          lastError = error;
+        }
+      }
+      throw lastError || new Error("Failed to connect to object nodes");
+    }
+
     const res = await this._connectPeers(peers);
     return [res, peers];
   };
 
 
 
-  connectToPeerWithAddr = async (peerAddr: string): Promise<Multiaddr> => {
+  connectToPeerWithAddr = async (
+    peerAddr: string,
+    options?: { forceReconnect?: boolean; timeout?: number },
+  ): Promise<Multiaddr> => {
+    const dialTimeout = options?.timeout ?? peer_dial_timeout;
     // 直接使用传入的地址拨号，不走链上查询
     let addr: Multiaddr;
     try {
@@ -101,30 +119,87 @@ export class DcUtil {
       throw new Error("peerId not found in peerAddr");
     }
 
-    // 检查是否已经连接
-    try {
-      const peerId = peerIdFromString(peerIdStr);
-      const connections = this.dcNodeClient?.libp2p.getConnections(peerId);
-      if (connections && connections.length > 0) {
-        if (connections[0].status === "open") {
-          return connections[0].remoteAddr;
-        }
-      }
-    } catch (e) {
-    }
-
     if (!this.dcNodeClient?.libp2p) {
       throw new Error("dcNodeClient is not initialized");
     }
+    const libp2p = this.dcNodeClient.libp2p;
 
-    const resCon = await this.dcNodeClient.libp2p.dial(addr, {
-      signal: AbortSignal.timeout(dial_timeout),
+    let peerId: any = null;
+    try {
+      peerId = peerIdFromString(peerIdStr);
+    } catch (e) {
+      peerId = null;
+    }
+
+    // 检查是否已经有可复用连接
+    if (peerId) {
+      try {
+        const connections = libp2p.getConnections(peerId);
+        const openConn = connections?.find((conn) => conn.status === "open");
+        if (openConn) {
+          if (options?.forceReconnect) {
+            // 强制重连：先断开旧连接，避免复用半死的 WSS 长连接
+            try {
+              await libp2p.hangUp(peerId);
+            } catch (e) {
+              console.warn(
+                "connectToPeerWithAddr: hangUp before reconnect failed",
+                e,
+              );
+            }
+          } else if (await this.isConnectionAlive(peerId)) {
+            // 复用前做一次存活探测，剔除"状态 open 但实际不可用"的连接
+            return openConn.remoteAddr;
+          } else {
+            try {
+              await libp2p.hangUp(peerId);
+            } catch (e) {
+              console.warn(
+                "connectToPeerWithAddr: hangUp stale connection failed",
+                e,
+              );
+            }
+          }
+        }
+      } catch (e) {
+        // 忽略，继续重新拨号
+      }
+    }
+
+    const resCon = await libp2p.dial(addr, {
+      signal: AbortSignal.timeout(dialTimeout),
     });
     if (!resCon) {
       throw new Error("dial peerAddr failed");
     }
 
     return addr;
+  };
+
+  // 通过 libp2p ping 探测连接是否真正存活。
+  // 注意：只有"探测超时（对端无响应）"才判定为失效；其它错误（例如对端不支持 ping
+  // 协议而快速抛错）一律视为存活，避免对不支持 ping 的节点造成无谓的断连重拨。
+  private isConnectionAlive = async (peerId: any): Promise<boolean> => {
+    const pingService = (this.dcNodeClient?.libp2p as any)?.services?.ping;
+    if (!pingService || typeof pingService.ping !== "function") {
+      return true;
+    }
+    const signal = AbortSignal.timeout(3000);
+    try {
+      await pingService.ping(peerId, { signal });
+      return true;
+    } catch (e) {
+      if (signal.aborted) {
+        // 探测超时，连接大概率已半死
+        console.warn(
+          "connectToPeerWithAddr: liveness ping timed out, will reconnect",
+          e,
+        );
+        return false;
+      }
+      // 快速失败（如不支持 ping 协议）：不判定为失效，继续复用
+      return true;
+    }
   };
 
 
@@ -159,10 +234,19 @@ export class DcUtil {
       const _this = this;
       const len = peerListJson.length;
 
+      if (len === 0) {
+        reject(new Error("peer list is empty"));
+        return;
+      }
+
       let num = 0;
 
       async function dialNodeAddr(i: number) {
         if (!peerListJson[i]) {
+          num++;
+          if (num >= len) {
+            reject(new Error("peer list contains no valid peer"));
+          }
           return;
         }
 
@@ -279,6 +363,37 @@ export class DcUtil {
     return client;
   };
 
+  connectToUserDcPeerCandidates = async (
+    account: Uint8Array,
+    excludedPeerId?: string,
+  ): Promise<Client[]> => {
+    const peerAddrs = await this.dcChain.getAccountPeers(account);
+    if (!peerAddrs || peerAddrs.length === 0 || !this.dcNodeClient?.libp2p) {
+      return [];
+    }
+
+    const candidates = excludedPeerId
+      ? peerAddrs.filter((peerId) => peerId !== excludedPeerId)
+      : peerAddrs;
+    const clients: Client[] = [];
+    for (const peerId of candidates) {
+      try {
+        const nodeAddr = await this._connectPeers([peerId]);
+        clients.push(
+          new Client(
+            this.dcNodeClient.libp2p,
+            this.dcNodeClient.blockstore,
+            nodeAddr,
+            dc_protocol,
+          ),
+        );
+      } catch (error) {
+        console.warn("connectToUserDcPeerCandidates error", error);
+      }
+    }
+    return clients;
+  };
+
   // 连接节点列表
   connectToUserAllDcPeers = async (
     account: Uint8Array,
@@ -352,7 +467,6 @@ export class DcUtil {
             reslove(null);
           }
         } catch (error) {
-          console.warn("nodeAddr catch return", error);
           num++;
           if (num >= len) {
             reslove(null);
@@ -480,9 +594,11 @@ export class DcUtil {
     return nodeAddr ? nodeAddr : undefined;
   };
 
-  getDefaultDcNodeAddr = async (): Promise<Multiaddr | undefined> => {
+  getDefaultDcNodeAddr = async (
+    excludedPeerId?: string,
+  ): Promise<Multiaddr | undefined> => {
     const peerId = await this._getConnectedPeerId();
-    if (peerId) {
+    if (peerId && peerId !== excludedPeerId) {
       let nodeAddr = await this._getNodeAddr(peerId);
       if (nodeAddr) {
         try {
@@ -494,6 +610,11 @@ export class DcUtil {
           }
         } catch (error) {}
       }
+      this.defaultPeerId = undefined;
+      localStorage.removeItem("defaultPeerId");
+    }
+    if (peerId === excludedPeerId) {
+      this.defaultPeerId = undefined;
       localStorage.removeItem("defaultPeerId");
     }
     // 获取节点上的默认节点列表，随机获取几个，批量连接节点，得到最快的节点
@@ -501,8 +622,14 @@ export class DcUtil {
     if (!allNodeList) {
       return;
     }
+    const candidateNodeList = excludedPeerId
+      ? allNodeList.filter((node) => node.split(",")[0] !== excludedPeerId)
+      : allNodeList;
+    if (candidateNodeList.length === 0) {
+      return;
+    }
     // 连接节点，得到最快的节点（随机取几个连接取最快，如果都没有连接上继续随机取）
-    const nodeAddr = await this._getConnectDcNodeList(allNodeList);
+    const nodeAddr = await this._getConnectDcNodeList(candidateNodeList);
     if (!nodeAddr) {
       console.warn("no node connected");
       return;
@@ -511,6 +638,7 @@ export class DcUtil {
     // 保存默认节点
     const defaultPeerId = getPeerIdString(nodeAddr);
     if (defaultPeerId) {
+      this.defaultPeerId = defaultPeerId.toString();
       localStorage.setItem("defaultPeerId", defaultPeerId.toString());
     }
     return nodeAddr as Multiaddr;
@@ -729,9 +857,6 @@ export class DcUtil {
 
           if (parsedMessage) {
             if (parsedMessage.type === Http2_Type.Close) {
-              console.log(
-                `Transfer completed - Blocks sent: ${blocksSent}, Bytes sent: ${(bytesSent / 1024 / 1024).toFixed(2)}MB`,
-              );
               return;
             }
             if (!handshakeFlag && parsedMessage.type === Http2_Type.Handshake) {
@@ -825,7 +950,10 @@ export class DcUtil {
         if (done) {
           break;
         }
-        const res = value instanceof Uint8ArrayList ? value.subarray() : value;
+        const res: Uint8Array =
+          value instanceof Uint8ArrayList
+            ? value.subarray()
+            : (value as Uint8Array);
         yield res;
       } catch (err) {
         console.warn("Stream chunk error:", err);

@@ -1,4 +1,4 @@
-import { IRTCOperations, IRTCAuthInfo, IRTCJoinRoomOptions, IRTCMember, IRTCStreamConfig, RTCChannelInviteMessage, IRTCCameraDevice, IRTCScreenShareConfig, RTCGenericEventCallback } from '../../interfaces/rtc-interface';
+import { IRTCOperations, IRTCAuthInfo, IRTCJoinRoomOptions, IRTCMember, IRTCStreamConfig, RTCChannelInviteMessage, IRTCCameraDevice, IRTCScreenShareConfig, RTCGenericEventCallback, RTC_VIDEO_PROFILES, DEFAULT_RTC_VIDEO_PROFILE } from '../../interfaces/rtc-interface';
 import DingRTC from 'dingrtc';
 import RTM from '@dingrtc/rtm';
 import { blockAliyunLogRequests } from '../util/aliyun-log-block';
@@ -77,6 +77,9 @@ export class AliyunRTCOperations implements IRTCOperations {
     }
   }
   private isMcuSubscribed: boolean = false;
+  // 是否已成功向 RTM 订阅 topic / 加入 session。仅当为 true 时 _doLeaveChannel 才会去
+  // unsubscribe / leaveSession，避免「尚未进房就退房」时底层抛出「cannot find specified session」误报告警。
+  private isRtmSubscribed: boolean = false;
   private remoteVideoTracks: Map<string, any> = new Map();
   private remoteScreenTracks: Map<string, any> = new Map();
   private mcuAudioTrack: any = null;
@@ -95,6 +98,14 @@ export class AliyunRTCOperations implements IRTCOperations {
     this.textDecoder = new TextDecoder();
   }
 
+  // 根据配置的视频档位(authInfo.videoProfile)解析摄像头采集规格(DingRTC dimension)。
+  // 未配置或非法值时回退默认档(HD/VD_1280x720)，与历史行为一致。
+  private getCameraDimension(): string {
+    const profile = this.authInfo?.videoProfile;
+    const spec = (profile && RTC_VIDEO_PROFILES[profile]) || RTC_VIDEO_PROFILES[DEFAULT_RTC_VIDEO_PROFILE];
+    return spec.dimension;
+  }
+
 
 
   public async init(authInfo: IRTCAuthInfo): Promise<void> {
@@ -110,6 +121,10 @@ export class AliyunRTCOperations implements IRTCOperations {
       
       // 创建客户端实例
       const RTCEngine = (DingRTC as any).default || DingRTC;
+
+      // 注意：DingRTC 新版的 setLogLevel 已废弃（调用会打印
+      // "[dingrtc]: setLogLevel is deprecated" 且本身是空操作），故不再调用。
+      // SDK 向 *.log.aliyuncs.com 的日志上报噪音由 blockAliyunLogRequests() 统一拦截。
       
       if (typeof RTCEngine.checkSystemRequirements === 'function') {
         const supported = RTCEngine.checkSystemRequirements();
@@ -212,13 +227,16 @@ export class AliyunRTCOperations implements IRTCOperations {
     if (this.rtmClient && this.authInfo.enableRTM) {
       try {
         if (typeof this.rtmClient.subscribe === 'function') {
-          // If we subscribe, we subscribe to both
-          try { await this.rtmClient.subscribe({ topic: userId }); } catch(e){}
+          // If we subscribe, we subscribe to both.
+          // 任一 topic 订阅成功即标记，确保后续 _doLeaveChannel 能正确退订（含个人 topic 已订阅但公共 topic 失败的部分订阅场景）。
+          try { await this.rtmClient.subscribe({ topic: userId }); this.isRtmSubscribed = true; } catch(e){}
 
           await this.rtmClient.subscribe({ topic: channelId });
+          this.isRtmSubscribed = true;
         } else if (typeof this.rtmClient.joinSession === 'function') {
           // Aliyun RTM V2: A client can only join one session at a time in joinSession() mode.
           await this.rtmClient.joinSession(channelId);
+          this.isRtmSubscribed = true;
         }
       } catch (err) {
         console.warn('Aliyun RTM: Failed to subscribe primary topics', err);
@@ -233,7 +251,7 @@ export class AliyunRTCOperations implements IRTCOperations {
     if (!this.isLocalCameraMuted) {
       this.cameraTrack = await RTCEngine.createCameraVideoTrack({
         frameRate: 15,
-        dimension: 'VD_1280x720',
+        dimension: this.getCameraDimension(),
       });
       // 如果之前设置过需要切换的摄像头（尤其是断连续命时），在此恢复指定设备
       if (this.currentCameraDeviceId && typeof this.cameraTrack.setDevice === 'function') {
@@ -309,7 +327,8 @@ export class AliyunRTCOperations implements IRTCOperations {
   private async _doLeaveChannel(): Promise<void> {
       this.hasJoined = false;
 
-      if (this.rtmClient && this.authInfo) {
+      // 仅在确实订阅/加入过 RTM session 时才退订，避免未进房就退房触发底层「cannot find specified session」误报。
+      if (this.rtmClient && this.authInfo && this.isRtmSubscribed) {
         try {
           if (typeof this.rtmClient.unsubscribe === 'function') {
             await this.rtmClient.unsubscribe({ topic: this.authInfo.userId });
@@ -320,7 +339,14 @@ export class AliyunRTCOperations implements IRTCOperations {
             }
           }
         } catch (err) {
-          console.warn('Aliyun RTM: Failed to unsubscribe primary topics', err);
+          // 「cannot find specified session / not found」是预期内的良性场景：进房前 _doJoinRoom 会做
+          // 防御性退房，而上一次 RTC leave() 或切换频道已使底层 RTM session 失效（isRtmSubscribed 尚未
+          // 同步复位）。此时退订必然抛该错，但对功能无任何影响，故静默忽略，避免污染控制台；
+          // 仅对真正未预期的错误保留告警。
+          const msg = String((err as any)?.message ?? err ?? '');
+          if (!/cannot find specified session|no\s*such\s*session|session\s*not\s*found|not\s*found/i.test(msg)) {
+            console.warn('Aliyun RTM: Failed to unsubscribe primary topics', err);
+          }
         }
       }
       if (this.rtcClient && typeof this.rtcClient.leave === 'function') {
@@ -356,6 +382,7 @@ export class AliyunRTCOperations implements IRTCOperations {
         this.mcuAudioTrack = null;
       }
       this.isMcuSubscribed = false;
+      this.isRtmSubscribed = false;
   }
 
   public async createRTCChannel(userIds: string[], channelDescription?: string, rtcConfig?: IRTCStreamConfig): Promise<string> {
@@ -411,53 +438,69 @@ export class AliyunRTCOperations implements IRTCOperations {
   }
 
   public destroy(): void {
-    if (this.rtcClient) {
-      if (typeof this.rtcClient.leave === 'function') {
-        this.rtcClient.leave().catch(() => {});
+    // teardown 必须「未初始化 / 已销毁时安全跳过」：任何一步都不得抛错，
+    // 否则会中断上层 leaveGame/destroy，并产生 "reading 'catch' of undefined"
+    // 之类的二次异常（例如底层 leave()/logout() 在半初始化状态下返回非 Promise）。
+    const safe = (fn: () => unknown): void => {
+      try {
+        const r = fn();
+        if (r && typeof (r as any).catch === 'function') {
+          (r as Promise<unknown>).catch(() => {});
+        }
+      } catch {
+        /* 资源未初始化或已释放，安全跳过 */
       }
+    };
+
+    if (this.rtcClient) {
+      const client = this.rtcClient;
+      if (typeof client.leave === 'function') safe(() => client.leave());
       this.rtcClient = null;
     }
-    
+
     if (this.rtmClient) {
-      if (typeof this.rtmClient.logout === 'function') {
-        this.rtmClient.logout().catch(() => {});
-      } else if (typeof this.rtmClient.leave === 'function') {
-        this.rtmClient.leave();
-      }
+      const rtm = this.rtmClient;
+      if (typeof rtm.logout === 'function') safe(() => rtm.logout());
+      else if (typeof rtm.leave === 'function') safe(() => rtm.leave());
       this.rtmClient = null;
     }
     if (this.cameraTrack) {
-      if (typeof this.cameraTrack.close === 'function') this.cameraTrack.close();
+      const t = this.cameraTrack;
+      if (typeof t.close === 'function') safe(() => t.close());
       this.cameraTrack = null;
     }
     if (this.screenTrack) {
-      if (typeof this.screenTrack.close === 'function') this.screenTrack.close();
+      const t = this.screenTrack;
+      if (typeof t.close === 'function') safe(() => t.close());
       this.screenTrack = null;
     }
     if (this.micTrack) {
-      if (typeof this.micTrack.close === 'function') this.micTrack.close();
+      const t = this.micTrack;
+      if (typeof t.close === 'function') safe(() => t.close());
       this.micTrack = null;
     }
-    
+
     for (const track of this.remoteVideoTracks.values()) {
-      if (typeof track.stopPlay === 'function') track.stopPlay();
-      else if (typeof track.stop === 'function') track.stop();
+      if (typeof track.stopPlay === 'function') safe(() => track.stopPlay());
+      else if (typeof track.stop === 'function') safe(() => track.stop());
     }
     this.remoteVideoTracks.clear();
 
     for (const track of this.remoteScreenTracks.values()) {
-      if (typeof track.stopPlay === 'function') track.stopPlay();
-      else if (typeof track.stop === 'function') track.stop();
+      if (typeof track.stopPlay === 'function') safe(() => track.stopPlay());
+      else if (typeof track.stop === 'function') safe(() => track.stop());
     }
     this.remoteScreenTracks.clear();
-    
+
     if (this.mcuAudioTrack) {
-      if (typeof this.mcuAudioTrack.stopPlay === 'function') this.mcuAudioTrack.stopPlay();
-      else if (typeof this.mcuAudioTrack.stop === 'function') this.mcuAudioTrack.stop();
+      const t = this.mcuAudioTrack;
+      if (typeof t.stopPlay === 'function') safe(() => t.stopPlay());
+      else if (typeof t.stop === 'function') safe(() => t.stop());
       this.mcuAudioTrack = null;
     }
 
     this.isMcuSubscribed = false;
+    this.isRtmSubscribed = false;
     this.eventListeners.clear();
   }
 
@@ -479,7 +522,7 @@ export class AliyunRTCOperations implements IRTCOperations {
         const RTCEngine = (DingRTC as any).default || DingRTC;
         this.cameraTrack = await RTCEngine.createCameraVideoTrack({
           frameRate: 15,
-          dimension: 'VD_1280x720',
+          dimension: this.getCameraDimension(),
         });
         if (this.currentCameraDeviceId && typeof this.cameraTrack.setDevice === 'function') {
           await this.cameraTrack.setDevice(this.currentCameraDeviceId).catch((e: Error) => console.warn(e));

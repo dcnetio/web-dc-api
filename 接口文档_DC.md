@@ -631,7 +631,7 @@ console.log('主题对象列表:', themes);
 **参数:**
 
 - `theme`: string - 主题标识符
-- `openFlag`: OpenFlag - 评论可见性标志
+- `openFlag`: OpenFlag - 评论可见性标志。**OpenFlag.PUBLIC(0)**=公开，任何人可读写；**OpenFlag.PRIVATE(1)**=私密，任何登录用户仍可发表评论，但每条评论默认仅“评论者本人+主题作者(管理员)”可见，主题作者可用 `setObjCommentPublic` 精选公开某条（公开后所有人可见）；**OpenFlag.AUTH(2)**=鉴权，需被授权才能访问
 - `commentSpace`: number (可选) - 评论空间大小，默认50MB
 
 **返回:** Promise<[number | null, Error | null]> - 状态码和错误
@@ -1127,6 +1127,42 @@ const [results, error] = await dc.keyvalue.getWithIndex(
 if (results) {
   const items = JSON.parse(results);
   console.log('索引查询结果:', items);
+}
+```
+
+<br>
+
+#### `getRecordCount(kvdb, vaccount)`
+
+获取keyvalue数据库的记录总条数（由节点自动维护的统计值）。新增一条全新记录时自动 +1，删除已存在记录时自动 -1。
+
+**说明:**
+
+- 统计为各节点本地自动维护，数据在多节点间最终收敛后计数也随之收敛。
+- value_count 数值累加类统计键不计入记录总条数。
+- 普通主题按 (写入用户, key) 维度计数；共享型主题（通过 `createSharedStore` 创建）按去重后的 key 计数。
+
+**参数:**
+
+- `kvdb`: KeyValueDB - keyvalue数据库实例
+- `vaccount`: string (可选) - 虚拟账户
+
+**返回:** Promise<[number | null, Error | null]> - 记录总条数和错误信息
+
+```typescript
+const store = await dc.keyvalue.getStore(
+  'myapp',
+  'my-app-settings',
+  'theme-author-pubkey'
+);
+
+const [count, error] = await dc.keyvalue.getRecordCount(
+  store,
+  'virtual-account-id' // 可选
+);
+
+if (error === null) {
+  console.log('记录总条数:', count);
 }
 ```
 

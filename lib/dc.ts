@@ -38,6 +38,10 @@ import { Client } from "./common/dcapi";
 import { ICollectionConfig, IDBInfo } from "./implements/threaddb/core/core";
 import { KeyManager } from "./common/dc-key/keyManager";
 import { initializeDatabase } from "./indexDB/db";
+import { sha256, uint8ArrayToHex } from "./util/utils";
+import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
+import { blake2b } from "@noble/hashes/blake2.js";
+import { keccak_256 } from "@noble/hashes/sha3.js";
 
 const logger = createLogger("DC");
 
@@ -54,9 +58,12 @@ export class DC implements DCContext {
   dcutil: DcUtil;
   privateKey: Ed25519PrivKey | undefined | null;
   publicKey: Ed25519PubKey | undefined;
-  parentPublicKey: Ed25519PubKey | undefined | null; // 应用私钥
+  parentPublicKey: Ed25519PubKey | undefined | null;
   dbThreadId: string = ""; // 当前用户的去中心化数据库ID
   ethAddress: string = ""; // 以太坊格式的公钥,16进制字符串
+  private postLoginMaintenance: Record<string, Promise<void>> = {};
+  private storagePurchaseNonce: { signer: string; next: bigint } | null = null;
+  private storagePurchaseNonceLock: Promise<void> = Promise.resolve();
 
   // 连接相关
   public connectedDc: DCConnectInfo = {};
@@ -110,6 +117,41 @@ export class DC implements DCContext {
 
     // 注册核心模块
     this.registerCoreModules(options.names || []);
+  }
+
+  private runPostLoginMaintenance(
+    threadid: string,
+    task: (isIOS: boolean) => void | Promise<void>,
+  ): void {
+    const isIOS = this.isIOSBrowser();
+    const enqueue = () => {
+      const previous = this.postLoginMaintenance[threadid] || Promise.resolve();
+      const queued = previous
+        .catch(() => undefined)
+        .then(() => task(isIOS))
+        .catch((error) => {
+          logger.warn("登录后的数据库维护失败:", error);
+        })
+        .finally(() => {
+          if (this.postLoginMaintenance[threadid] === queued) {
+            delete this.postLoginMaintenance[threadid];
+          }
+        });
+      this.postLoginMaintenance[threadid] = queued;
+    };
+
+    if (isIOS) {
+      setTimeout(enqueue, 30000);
+      return;
+    }
+    enqueue();
+  }
+
+  private isIOSBrowser(): boolean {
+    return (
+      typeof navigator !== "undefined" &&
+      /iPhone|iPad|iPod/i.test(navigator.userAgent)
+    );
   }
 
   /**
@@ -261,6 +303,298 @@ export class DC implements DCContext {
     this.accountInfo = accountInfo;
   }
 
+  async Bc_GetStoragePrices(): Promise<unknown[]> {
+    const chainApi = this.getChainApi();
+    const storagePackages = await (chainApi.query as any).dcNode.storagePackages();
+    const raw = storagePackages.toJSON();
+
+    if (!Array.isArray(raw)) {
+      throw new Error("链上存储套餐数据格式无效");
+    }
+    // 链上返回数组 [packageId, spaceSizeBytes, price, duration, extra]，转为对象
+    return raw.map((item: any) => {
+      if (Array.isArray(item)) {
+        return {
+          packageId: Number(item[0] ?? 0),
+          spaceSize: Number(item[1] ?? 0),
+          price:     String(item[2] ?? "0"),
+        };
+      }
+      return item;
+    });
+  }
+
+  async Bc_SubscribeStorage(packageId: number): Promise<void> {
+    const targetAccount = this.getStorageOwnerAddress();
+    const storagePackage = await this.getStoragePackage(packageId);
+    await this.submitStoragePurchase(
+      targetAccount,
+      packageId,
+      storagePackage.price,
+    );
+  }
+
+  async Bc_SubscribeStorageForNFTAccount(
+    packageId: number,
+    nftAccount: string,
+  ): Promise<void> {
+    if (!nftAccount.trim()) {
+      throw new Error("NFT 账户不能为空");
+    }
+
+    const chainApi = this.getChainApi();
+    const accountHash = await sha256(new TextEncoder().encode(nftAccount));
+    const targetAccount = await (chainApi.query as any).dcNode.nftToWalletAccount(
+      `0x${uint8ArrayToHex(accountHash)}`,
+    );
+    const resolvedAccount = targetAccount.isSome
+      ? targetAccount.unwrap()
+      : targetAccount;
+
+    if (targetAccount.isNone || this.isEmptyAccountId(resolvedAccount)) {
+      throw new Error("NFT 账户未绑定链上钱包账户");
+    }
+
+    const storagePackage = await this.getStoragePackage(packageId);
+    await this.submitStoragePurchase(
+      resolvedAccount.toString(),
+      packageId,
+      storagePackage.price,
+    );
+  }
+
+  private getChainApi() {
+    if (!this.initialized || !this.dcChain.dcchainapi) {
+      throw new Error("区块链尚未初始化");
+    }
+    return this.dcChain.dcchainapi;
+  }
+
+  private async getChainSignerAddress(): Promise<string> {
+    const addresses = [
+      this.ethAddress,
+      this.userInfo?.ethAccount,
+      this.accountInfo?.account,
+    ];
+    const signerAddress = addresses.find((address) =>
+      /^0x[0-9a-fA-F]{40}$/.test(address || ""),
+    );
+    if (signerAddress) {
+      this.ethAddress = signerAddress;
+      return signerAddress;
+    }
+    const [walletAddress, walletError] = await this.auth?.getEvmAccountFromWallet()
+      ?? [null, new Error("钱包认证模块不可用")];
+    if (walletError || !walletAddress) {
+      throw walletError || new Error("请重新登录后使用主账户支付存储套餐");
+    }
+    return walletAddress;
+  }
+
+  private getStorageOwnerAddress(): string {
+    const publicKey = this.publicKey?.raw;
+    if (!publicKey || publicKey.length !== 32) {
+      throw new Error("请重新登录后使用当前账户兑换存储套餐");
+    }
+    return `0x${uint8ArrayToHex(publicKey)}`;
+  }
+
+  private isEmptyAccountId(account: any): boolean {
+    const accountId = account?.toString?.() || "";
+    return !accountId || accountId === "0x" || /^0x0+$/.test(accountId);
+  }
+
+  private async getStoragePackage(
+    packageId: number,
+  ): Promise<{ price: string }> {
+    if (!Number.isInteger(packageId) || packageId < 0 || packageId > 0xffffffff) {
+      throw new Error("存储套餐 ID 无效");
+    }
+
+    const packages = await this.Bc_GetStoragePrices();
+    const storagePackage = packages.find(
+      (item: any) => Number(item.packageId ?? item.package_id) === packageId,
+    ) as any;
+    const price = storagePackage?.price;
+
+    if (price === undefined || price === null) {
+      throw new Error("指定存储套餐不存在");
+    }
+    const normalizedPrice = String(price);
+    if (!/^\d+$/.test(normalizedPrice)) {
+      throw new Error("链上存储套餐价格无效");
+    }
+    return { price: normalizedPrice };
+  }
+
+  private getDispatchErrorMessage(dispatchError: any): string {
+    if (dispatchError?.isModule) {
+      try {
+        const chainApi = this.getChainApi();
+        const decoded = chainApi.registry.findMetaError(dispatchError.asModule);
+        return `${decoded.section}.${decoded.name}: ${decoded.docs.join(" ")}`;
+      } catch {
+        // Fall back to the codec's textual form if runtime metadata is unavailable.
+      }
+    }
+    return dispatchError?.toString?.() || "链上交易执行失败";
+  }
+
+  private async submitStoragePurchase(
+    targetAccount: string,
+    packageId: number,
+    price: string,
+  ): Promise<void> {
+    const chainApi = this.getChainApi();
+    const signerAddress = await this.getChainSignerAddress();
+    const transaction = (chainApi.tx as any).dcNode.purchaseStorage(
+      targetAccount,
+      packageId,
+      price,
+    );
+    const nonce = await this.reserveStoragePurchaseNonce(chainApi, signerAddress);
+    const runtimeVersion = await chainApi.rpc.state.getRuntimeVersion();
+    const genesisHash = await chainApi.rpc.chain.getBlockHash(0);
+    const method = transaction.method.toU8a();
+    const era = new Uint8Array([0]);
+    const compactNonce = this.encodeCompact(nonce);
+    const compactTip = new Uint8Array([0]);
+    const specVersion = this.encodeU32(runtimeVersion.specVersion.toNumber());
+    const transactionVersion = this.encodeU32(runtimeVersion.transactionVersion.toNumber());
+    const genesis = genesisHash.toU8a();
+    const payload = this.concatBytes(
+      method,
+      era,
+      compactNonce,
+      compactTip,
+      specVersion,
+      transactionVersion,
+      genesis,
+      genesis,
+    );
+    const payloadHash = keccak_256(
+      payload.length > 256 ? blake2b(payload, { dkLen: 32 }) : payload,
+    );
+    const [walletSignature, signingError] = await this.auth?.signRawDigestWithWallet(
+      `0x${bytesToHex(payloadHash)}`,
+    ) ?? [null, new Error("钱包认证模块不可用")];
+    if (signingError || !walletSignature?.signature) {
+      throw signingError || new Error("交易签名失败");
+    }
+    const signature = hexToBytes(walletSignature.signature.replace(/^0x/, ""));
+    if (signature.length !== 65) {
+      throw new Error("钱包返回的 ECDSA 签名长度无效");
+    }
+    const signer = hexToBytes(signerAddress.slice(2));
+    const body = this.concatBytes(
+      new Uint8Array([0x84]),
+      signer,
+      signature,
+      era,
+      compactNonce,
+      compactTip,
+      method,
+    );
+    const extrinsic = `0x${bytesToHex(this.concatBytes(this.encodeCompact(BigInt(body.length)), body))}`;
+    const rpcProvider = (chainApi as unknown as {
+      _rpcCore: { provider: { send: (method: string, params: unknown[]) => Promise<unknown> } };
+    })._rpcCore.provider;
+    try {
+      await rpcProvider.send("author_submitExtrinsic", [extrinsic]);
+    } catch (error) {
+      this.invalidateStoragePurchaseNonce(signerAddress, nonce);
+      throw error;
+    }
+  }
+
+  private async reserveStoragePurchaseNonce(
+    chainApi: any,
+    signerAddress: string,
+  ): Promise<bigint> {
+    let releaseLock: (() => void) | undefined;
+    const previousLock = this.storagePurchaseNonceLock;
+    this.storagePurchaseNonceLock = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    await previousLock;
+
+    try {
+      let pendingNonce: bigint;
+      try {
+        const nextIndex = await chainApi.rpc.system.accountNextIndex(signerAddress);
+        pendingNonce = BigInt(nextIndex.toString());
+      } catch {
+        const accountInfo = await chainApi.query.system.account(signerAddress);
+        pendingNonce = BigInt(accountInfo.nonce.toString());
+      }
+
+      const normalizedSigner = signerAddress.toLowerCase();
+      if (
+        !this.storagePurchaseNonce ||
+        this.storagePurchaseNonce.signer !== normalizedSigner ||
+        pendingNonce > this.storagePurchaseNonce.next
+      ) {
+        this.storagePurchaseNonce = {
+          signer: normalizedSigner,
+          next: pendingNonce,
+        };
+      }
+
+      const nonce = this.storagePurchaseNonce.next;
+      this.storagePurchaseNonce.next = nonce + 1n;
+      return nonce;
+    } finally {
+      releaseLock?.();
+    }
+  }
+
+  private invalidateStoragePurchaseNonce(signerAddress: string, nonce: bigint): void {
+    const normalizedSigner = signerAddress.toLowerCase();
+    if (
+      this.storagePurchaseNonce?.signer === normalizedSigner &&
+      this.storagePurchaseNonce.next === nonce + 1n
+    ) {
+      this.storagePurchaseNonce = null;
+    }
+  }
+
+  private encodeCompact(value: bigint): Uint8Array {
+    if (value < 0n) throw new Error("紧凑整数不能为负数");
+    if (value < 1n << 6n) return new Uint8Array([Number(value << 2n)]);
+    if (value < 1n << 14n) {
+      const encoded = Number((value << 2n) | 1n);
+      return new Uint8Array([encoded & 0xff, encoded >> 8]);
+    }
+    if (value < 1n << 30n) {
+      const encoded = Number((value << 2n) | 2n);
+      return new Uint8Array([encoded & 0xff, (encoded >> 8) & 0xff, (encoded >> 16) & 0xff, encoded >> 24]);
+    }
+    const bytes: number[] = [];
+    let current = value;
+    while (current > 0n) {
+      bytes.push(Number(current & 0xffn));
+      current >>= 8n;
+    }
+    if (bytes.length < 4 || bytes.length > 67) throw new Error("紧凑整数超出编码范围");
+    return new Uint8Array([((bytes.length - 4) << 2) | 3, ...bytes]);
+  }
+
+  private encodeU32(value: number): Uint8Array {
+    const bytes = new Uint8Array(4);
+    new DataView(bytes.buffer).setUint32(0, value, true);
+    return bytes;
+  }
+
+  private concatBytes(...parts: Uint8Array[]): Uint8Array {
+    const result = new Uint8Array(parts.reduce((length, part) => length + part.length, 0));
+    let offset = 0;
+    for (const part of parts) {
+      result.set(part, offset);
+      offset += part.length;
+    }
+    return result;
+  }
+
   /**
    * 获取当前用户的去中心数据库信息,如果用户数据库不存在,则会自动创建
    * @param collections 集合配置数组，定义数据库中的集合结构
@@ -330,13 +664,25 @@ export class DC implements DCContext {
                 // 需要升级表结构
                 await this.db.upgradeCollections(threadid, collections);
               }
-              // 后台异步刷新数据库，不阻塞登录流程
-              this.db.refreshDBFromDC(threadid).then(async () => {
-                // 同步完成后判断 logs counts
+              this.runPostLoginMaintenance(threadid, async (isIOS) => {
+                if (this.dbThreadId !== threadid) {
+                  logger.info("跳过已失效会话的数据库维护");
+                  return;
+                }
+                // 先确保本地容量，再写入远端拉取的数据。
+                await this.autoExpandDBSpace(this, threadid);
+                // iOS 保留必要的数据拉取，但不使用多节点并发，减少首页内存峰值。
+                const refreshErr = await this.db!.refreshDBFromDC(
+                  threadid,
+                  !isIOS,
+                );
+                if (refreshErr) {
+                  console.warn("后台刷新数据库失败:", refreshErr);
+                  return;
+                }
                 try {
                   const [counts, countErr] = await this.db!.getDBRecordsCount(threadid);
                   if (!countErr && counts >= Number(preCount) + 1000) {
-                    // 当counts大于等于precount+1000时，导出本地数据库并存到 DC
                     const [threadInfo, fileBytes, exportErr] = await this.db!.exportDBToFile(threadid, "db-export.txt", rk, false);
                     if (!exportErr && fileBytes) {
                       const file = new File([fileBytes as any], "db-export.txt", { type: "text/plain" });
@@ -344,7 +690,6 @@ export class DC implements DCContext {
                       if (fileMod) {
                         const [fileId, addErr] = await fileMod.addFile(file, "", () => {});
                         if (!addErr && fileId) {
-                          // 导出后更新用户 dbConfig （包含 fid 和 counts）
                           const remark = `${fileId}|${counts}`;
                           await this.setUserDefaultDB(this, threadid, rk, sk, remark);
                           logger.info("用户数据库已成功导出并更新至 DC, 最新文件ID: " + fileId);
@@ -355,18 +700,18 @@ export class DC implements DCContext {
                 } catch (e) {
                   logger.warn("检查或导出本地数据库记录出错:", e);
                 }
-              }).catch((err) => {
-                console.warn("后台刷新数据库失败:", err);
-              });
-              //3秒后将本地数据库同步到DC
-              setTimeout(() => {
-                if (this.db) {
-                  this.db.syncDBToDC(threadid);
+                // 导出维护完成后再回推，避免拉取、导出和同步同时占用内存。
+                await new Promise<void>((resolve) => {
+                  setTimeout(resolve, isIOS ? 3000 : 5000);
+                });
+                if (!this.db) return;
+                const syncErr = await this.db.syncDBToDC(threadid);
+                if (syncErr) {
+                  console.warn("后台同步数据库失败:", syncErr);
+                  return;
                 }
-              }, 5000);
+              });
               this.dbThreadId = dbinfo.id;
-              // 自动扩容threaddb,当threaddb的可用空间小于10MB，自动扩容50MB,无需等待结果
-              this.autoExpandDBSpace(this, this.dbThreadId);
               return [dbinfo, null];
             } else if (threadid != "") {
               //本地数据库不存在,从DC同步
@@ -378,17 +723,28 @@ export class DC implements DCContext {
                 sk,
                 true,
                 collections,
-                fid
+                fid,
+                !this.isIOSBrowser(),
               );
               const [dbinfo, error] = await this.db.getDBInfo(threadid);
               if (dbinfo != null && !error) {
                 this.dbThreadId = dbinfo.id;
-                // 后台异步刷新数据库，不阻塞登录流程
-                this.db.refreshDBFromDC(threadid).catch((err) => {
-                  console.warn("后台刷新数据库失败:", err);
+                this.runPostLoginMaintenance(threadid, async (isIOS) => {
+                  if (this.dbThreadId !== threadid) {
+                    logger.info("跳过已失效会话的数据库维护");
+                    return;
+                  }
+                  // 本地库刚建立完成时同样先扩容，再进行后续刷新。
+                  await this.autoExpandDBSpace(this, threadid);
+                  const refreshErr = await this.db!.refreshDBFromDC(
+                    threadid,
+                    !isIOS,
+                  );
+                  if (refreshErr) {
+                    console.warn("后台刷新数据库失败:", refreshErr);
+                    return;
+                  }
                 });
-                // 自动扩容threaddb,当threaddb的可用空间小于10MB，自动扩容50MB,无需等待结果
-                this.autoExpandDBSpace(this, this.dbThreadId);
                 return [dbinfo, null]; //返回dbinfo;
               } else {
                 // 获取DB失败
@@ -756,6 +1112,7 @@ export class DC implements DCContext {
   }
   setPrivateKey(appPrivateKey: Ed25519PrivKey | null) {
     this.privateKey = appPrivateKey;
+    this.publicKey = appPrivateKey?.publicKey ?? undefined;
   }
   /**
    * 创建DC客户端

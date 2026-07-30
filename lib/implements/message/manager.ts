@@ -61,14 +61,13 @@ export class MessageManager {
       if(!receiverClient){
         return [null, Errors.ErrNoReceiverPeerConnected]
       }
-      const token = await receiverClient.GetToken(
+      await receiverClient.GetToken(
         appId,
         sendPublicKey.string(),
         (payload: Uint8Array): Promise<Uint8Array> => {
           return this.context.sign(payload);
         }
       );
-      receiverClient.token = token;
   
       const messageClient = new MessageClient(
         this.context.AccountBackupDc.client,
@@ -108,14 +107,13 @@ export class MessageManager {
           const publicKeyString = publickey;
           // 获取token
           if(!client.token) {
-            const token = await client.GetToken(
+            await client.GetToken(
               appId,
               publicKeyString,
               (payload: Uint8Array): Promise<Uint8Array> => {
                 return this.context.sign(payload);
               }
             );
-            client.token = token;
           }
           const messageClient = new MessageClient(
             client,
