@@ -1,6 +1,6 @@
 {
   "name": "web-dc-api",
-  "version": "0.2.69",
+  "version": "0.3.12",
   "description": "一个革命性的去中心化 Web 开发 SDK，让您无需任何服务器即可构建完整的互联网应用",
   "type": "module",
   "sideEffects": false,
@@ -13,6 +13,7 @@
       "import": "./dist/esm/index.js",
       "require": "./dist/cjs/index.cjs"
     },
+    "./sw.js": "./dist/sw.js",
     "./package.json": "./package.json"
   },
   "repository": {
@@ -30,7 +31,9 @@
     "gen:dcnet-proto": "bash scripts/generate-dcnet-proto.sh",
     "check:proto-sync": "bash scripts/check-proto-sync.sh",
     "fix:pb": "node scripts/fix-pb.cjs",
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "node --test test/unit/*.test.mjs",
+    "test:unit": "npm test",
+    "test:build": "npm run build && bash scripts/check-browser-compat.sh",
     "dev": "nodemon --watch lib --ext ts,tsx,js,jsx,json --ignore 'src/**/*.test.ts' --exec 'npx yalc publish --push'"
   },
   "author": "",
@@ -66,7 +69,7 @@
     "datastore-idb": "^4.0.1",
     "dingrtc": "^3.9.31",
     "dompurify": "^3.4.0",
-    "grpc-libp2p-client": "^0.0.43",
+    "grpc-libp2p-client": "^0.0.56",
     "helia": "^6.0.0",
     "html2canvas": "^1.4.1",
     "jose": "^6.0.8",

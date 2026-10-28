@@ -8,11 +8,13 @@ import { Errors } from "../../common/error";
 import { DCContext } from "../../../lib/interfaces/DCContext";
 import {
   AIStreamResponseFlag,
+  AIProxyCallContext,
   GetUserAIProxyAuthParams,
   OnStreamResponseType,
   ProxyCallConfig,
 } from "../../common/types/types";
 import { error } from "ajv/dist/vocabularies/applicator/dependencies";
+import type { AIProxyConfigReadOptions } from "../../../lib/interfaces/aiproxy-interface";
 
 export class AIProxyClient {
   client: Client;
@@ -26,7 +28,8 @@ export class AIProxyClient {
   async GetAIProxyConfig(
     appId: string,
     themeAuthor: string,
-    configTheme: string
+    configTheme: string,
+    options?: AIProxyConfigReadOptions,
   ): Promise<[configData: string, userCount: number, nextSeekKey: Uint8Array | null, error: Error | null]> {
     const message = new dcnet.pb.GetAIProxyConfigRequest({});
     message.appId = new TextEncoder().encode(appId);
@@ -56,7 +59,8 @@ export class AIProxyClient {
       const reply = await grpcClient.unaryCall(
         "/dcnet.pb.Service/GetAIProxyConfig",
         messageBytes,
-        30000
+        options?.timeoutMs ?? 30000,
+        options?.signal,
       );
       const [configData, userCount, nextSeekKey] = decodeReply(reply);
       return [configData, userCount, nextSeekKey, null];
@@ -74,7 +78,9 @@ export class AIProxyClient {
           this.context.getPublicKey().string(),
           (payload: Uint8Array): Promise<Uint8Array> => {
             return this.context.sign(payload);
-          }
+          },
+          undefined,
+          options?.signal,
         );
         if (!token) {
           throw new Error(Errors.INVALID_TOKEN.message);
@@ -82,7 +88,8 @@ export class AIProxyClient {
         const reply = await grpcClient.unaryCall(
           "/dcnet.pb.Service/GetAIProxyConfig",
           messageBytes,
-          30000
+          options?.timeoutMs ?? 30000,
+          options?.signal,
         );
         const [configData, userCount, nextSeekKey] = decodeReply(reply);
         return [configData, userCount, nextSeekKey, null];
@@ -226,7 +233,7 @@ export class AIProxyClient {
   }
 
   async DoAIProxyCall(
-    context: { signal?: AbortSignal },
+    context: AIProxyCallContext,
     appId: string,
     themeAuthor: string,
     configTheme: string,
@@ -269,8 +276,13 @@ export class AIProxyClient {
     let timeoutTimer: NodeJS.Timeout | null = null;
     let isCompleted = false;
     let isAborted = false;
+    let activeStreamController: AbortController | null = null;
     let contentDecoder = new TextDecoder();
     let errDecoder = new TextDecoder();
+    const requestedIdleTimeout = Number(context.streamIdleTimeoutMs);
+    const streamIdleTimeoutMs = Number.isFinite(requestedIdleTimeout)
+      ? Math.min(Math.max(requestedIdleTimeout, 30_000), 10 * 60_000)
+      : 60_000;
 
     const decodeStreamChunk = (
       decoder: TextDecoder,
@@ -310,19 +322,26 @@ export class AIProxyClient {
       clearTimeoutTimer();
       timeoutTimer = setTimeout(() => {
         if (!isCompleted && !isAborted && hasStartedReceiving) {
-          console.warn("DoAIProxyCall 数据流超时，超过30秒未收到数据");
+          console.warn(
+            `DoAIProxyCall 数据流超时，超过${streamIdleTimeoutMs / 1000}秒未收到数据`,
+          );
           isAborted = true;
+
+          // STREAM_HANG is terminal for this attempt. Abort the actual gRPC
+          // call before the application starts a retry; notifying only the UI
+          // leaves the old stream alive for up to the one-hour call timeout.
+          activeStreamController?.abort();
 
           // 通知调用者超时
           if (onStreamResponse) {
             onStreamResponse(
               AIStreamResponseFlag.STREAM_HANG,
               "",
-              "数据流超时：超过30秒未收到响应数据"
+              `数据流超时：超过${streamIdleTimeoutMs / 1000}秒未收到响应数据`
             );
           }
         }
-      }, 60000); // 60秒超时
+      }, streamIdleTimeoutMs);
     };
 
     // 检查是否已经被中止
@@ -398,7 +417,10 @@ export class AIProxyClient {
 
     const onErrorCallback = async (error: unknown) => {
       if (isAborted || checkAborted() || isCompleted) return;
-      //不要标记完成,和清理定时器,统一由onEndCallback处理
+      // gRPC error paths do not subsequently invoke onEndCallback. Mark this
+      // attempt terminal now so the idle timer cannot emit a second failure.
+      isCompleted = true;
+      clearTimeoutTimer();
       if (onStreamResponse) {
         onStreamResponse(
           AIStreamResponseFlag.OTHER_ERROR,
@@ -411,18 +433,30 @@ export class AIProxyClient {
     const executeStreamCall = async (client: Libp2pGrpcClient) => {
       resetAttemptState();
       setTimeoutTimer();
+      const streamController = new AbortController();
+      activeStreamController = streamController;
+      if (context.signal?.aborted) {
+        streamController.abort();
+      }
 
-      await client.Call(
-        "/dcnet.pb.Service/DoAIProxyCall",
-        messageBytes,
-        3600 * 1000,
-        "server-streaming",
-        onDataCallback,
-        undefined,
-        onEndCallback,
-        onErrorCallback,
-        context
-      );
+      try {
+        await client.Call(
+          "/dcnet.pb.Service/DoAIProxyCall",
+          messageBytes,
+          3600 * 1000,
+          "server-streaming",
+          onDataCallback,
+          undefined,
+          onEndCallback,
+          onErrorCallback,
+          { ...context, signal: streamController.signal }
+        );
+      } finally {
+        streamController.abort();
+        if (activeStreamController === streamController) {
+          activeStreamController = null;
+        }
+      }
     };
 
     // 监听外部中止信号 - 这不会拦截信号，只是添加监听器
@@ -439,6 +473,7 @@ export class AIProxyClient {
       abortListener = () => {
         isAborted = true;
         clearTimeoutTimer();
+        activeStreamController?.abort();
         console.log("DoAIProxyCall 被外部中止");
         if (abortListener && context.signal) {
           //确保只触发一次
@@ -499,7 +534,6 @@ export class AIProxyClient {
         return 0;
       }
       isCompleted = true;
-      console.warn("DoAIProxyCall error:", error);
       throw error;
     } finally {
       // 确保定时器被清理

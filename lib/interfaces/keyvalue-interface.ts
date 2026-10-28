@@ -22,6 +22,16 @@ export interface IKeyValueOperations {
    */
   createStore(appId: string,theme: string, space: number, type: KeyValueStoreType): Promise<[KeyValueDB|null, Error | null]>;
 
+  /** 创建由虚拟账号持有的 key-value 存储库。 */
+  createStoreForVAccount(
+    appId: string,
+    themeAuthor: string,
+    theme: string,
+    space: number,
+    type: KeyValueStoreType,
+    vaccount: string,
+  ): Promise<[KeyValueDB | null, Error | null]>;
+
   /**
    * 创建共享型 key-value 存储库：同一个 key 全局只保留唯一最新值，按时间戳后写覆盖。
    * 内部自动把主题名规范化为 `keyvalue_shared_` 前缀，调用方无需关心命名约定。
@@ -49,7 +59,12 @@ export interface IKeyValueOperations {
    * @param themeAuthor 数据库创建者的公钥
    * @returns keyvalue数据库实例
    */
-  getStore(appId: string, theme: string, themeAuthor: string): Promise<[KeyValueDB|null, Error | null]> ;
+  getStore(
+    appId: string,
+    theme: string,
+    themeAuthor: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<[KeyValueDB|null, Error | null]> ;
 
   /**
    * 配置主题的授权信息
@@ -248,7 +263,13 @@ export interface IKeyValueOperations {
   getValues(
     kvdb: KeyValueDB,
     key: string,
-    options: { limit?: number; seekKey?: string; direction?: Direction; offset?: number } ,
+    options: {
+      limit?: number;
+      seekKey?: string;
+      direction?: Direction;
+      offset?: number;
+      signal?: AbortSignal;
+    } ,
     vaccount?: string
   ): Promise<[string | null, Error | null]>;
 
@@ -306,7 +327,6 @@ export interface IKeyValueOperations {
     vaccount?: string
   ): Promise<[string | null, Error | null]> ;
 }
-
 
 
 

@@ -41,6 +41,18 @@ export interface IRenewPackageInfo {
    */
   scene?: string;
   /**
+   * 套餐关联的主题标识。
+   */
+  theme?: string;
+  /**
+   * 套餐关联的主题作者标识。
+   */
+  themeAuthor?: string;
+  /**
+   * 套餐关联的主题 AppID。
+   */
+  themeAppid?: string;
+  /**
    * AI 应用 AppID（AI 套餐相关）。
    */
   aiAppid?: string;
@@ -102,6 +114,12 @@ export interface IRenewPackageInfo {
    * 备注信息
    */
   remark?: string;
+  /** 是否仅限该应用下首次付款用户；推荐套餐会自动启用。 */
+  firstPayOnly?: boolean;
+  /** 是否必须通过推荐人购买；推荐套餐仅限本应用未购买且未绑定推荐人的用户。 */
+  requireRecommender?: boolean;
+  /** 推荐人的最低等级要求，0 表示公开套餐。 */
+  requireRecommenderLevel?: number;
 }
 
 /**
@@ -217,6 +235,12 @@ export interface IPackageApplyRequest {
    * 备注信息
    */
   remark?: string;
+  /** 是否仅限该应用下首次付款用户；推荐套餐会自动启用。 */
+  firstPayOnly?: boolean;
+  /** 是否必须通过推荐人购买；推荐套餐仅限本应用未购买且未绑定推荐人的用户。 */
+  requireRecommender?: boolean;
+  /** 推荐人的最低等级要求，0 表示公开套餐。 */
+  requireRecommenderLevel?: number;
 }
 
 /**
@@ -257,6 +281,72 @@ export interface IPackageConfigListResult {
    * 总记录数。
    */
   total: number;
+}
+
+/** 应用内的一条推广奖励比例策略。 */
+export interface IRecommenderAppPolicy {
+  id: number;
+  serviceAppid: string;
+  /** 非空表示单个推荐人的特殊覆盖策略。 */
+  recommenderPubkey: string;
+  /** 大于 0 表示应用的对应等级策略；特殊推荐人覆盖时为 0。 */
+  recommenderLevel: number;
+  hasFirstPayRatio: boolean;
+  firstPayRatio: number;
+  hasSubsequentPayRatio: boolean;
+  subsequentPayRatio: number;
+  remark: string;
+  createTime: string;
+  updateTime: string;
+}
+
+/** 支付网关应用管理中维护的推荐人等级定义。 */
+export interface IRecommenderLevelDefinition {
+  id: number;
+  level: number;
+  name: string;
+  description: string;
+  remark: string;
+  createTime: string;
+  updateTime: string;
+}
+
+/** 可管理某个应用推广比例的授权用户。 */
+export interface IRecommenderAppManager {
+  id: number;
+  serviceAppid: string;
+  managerPubkey: string;
+  grantedBy: string;
+  grantedByType: "admin" | "owner" | string;
+  remark: string;
+  createTime: string;
+  updateTime: string;
+}
+
+/** 当前签名用户在应用推广配置中的权限。 */
+export interface IRecommenderAppPolicyAccess {
+  role: "owner" | "manager" | string;
+  canManagePolicy: boolean;
+  canManageManagers: boolean;
+  ownerPubkey: string;
+  signerPubkey: string;
+}
+
+export interface IRecommenderAppPolicyInput {
+  serviceAppid: string;
+  recommenderPubkey?: string;
+  recommenderLevel?: number;
+  hasFirstPayRatio: boolean;
+  firstPayRatio?: number;
+  hasSubsequentPayRatio: boolean;
+  subsequentPayRatio?: number;
+  remark?: string;
+}
+
+export interface IRecommenderAppManagerInput {
+  serviceAppid: string;
+  managerPubkey: string;
+  remark?: string;
 }
 
 /**
@@ -310,6 +400,17 @@ export interface IPendingGatewayPayment {
    * 创建时间戳（毫秒）。
    */
   createdAt: number;
+}
+
+/**
+ * 支付网关订单账本写入者配置。
+ * 由支付网关通过 libp2p gRPC 返回，供应用初始化共享订单账本权限。
+ */
+export interface IPaymentLedgerWriterConfig {
+  /** 订单账本主题。 */
+  theme: string;
+  /** 支付网关写入订单事实时使用的 DC 公钥。 */
+  writerPubkey: string;
 }
 
 /**
@@ -411,6 +512,11 @@ export interface IPayOperations {
   }): void;
 
   /**
+   * 通过支付网关 libp2p gRPC 获取订单账本写入者配置。
+   */
+  getPaymentLedgerWriter(): Promise<IPaymentLedgerWriterConfig>;
+
+  /**
    * 查询支付订单列表。
    * @param options 查询条件
    * @returns 订单记录数组
@@ -437,6 +543,87 @@ export interface IPayOperations {
      */
     skipBillCheck?: boolean;
   }): Promise<IPaymentOrderRecord[]>;
+
+  /**
+   * 按应用维度查询订单（商品管理 / 统计分析用）。
+   * 返回该应用下所有买家的订单，因此网关要求调用者是应用 owner
+   * 或配置的统计管理员。订单由支付网关写入，此接口只读。
+   * @param options 查询条件（dappid / 分页 / 商品 / 状态 / 时间过滤）
+   * @returns 订单记录数组
+   */
+  listOrdersByDappid(options: {
+    /**
+     * 应用ID（可选，缺省用当前应用）。
+     */
+    dappid?: string;
+    /**
+     * 页码。
+     */
+    pageNum?: number;
+    /**
+     * 每页大小。
+     */
+    pageSize?: number;
+    /**
+     * 商品价格 key（可选）。
+     */
+    priceKey?: string;
+    /** 推荐人 pubkey；不传时 SDK 自动读取当前 URL 或本地已保存值。 */
+    recommender?: string;
+    /**
+     * 套餐/商品 ID（可选）。
+     */
+    pkgId?: number;
+    /**
+     * 支付状态（可选）。
+     */
+    payStatus?: number;
+    /**
+     * 起始时间（毫秒时间戳，可选）。
+     */
+    startTime?: number;
+    /**
+     * 结束时间（毫秒时间戳，左闭右开，可选）。
+     */
+    endTime?: number;
+  }): Promise<IPaymentOrderRecord[]>;
+
+  /**
+   * 按应用维度分页查询订单，返回总数供分页 UI 使用。
+   * 过滤条件与 listOrdersByDappid 一致。
+   */
+  listOrdersByDappidPage(options: {
+    dappid?: string;
+    pageNum?: number;
+    pageSize?: number;
+    priceKey?: string;
+    pkgId?: number;
+    payStatus?: number;
+    startTime?: number;
+    endTime?: number;
+  }): Promise<{
+    list: IPaymentOrderRecord[];
+    total: number;
+    pageNum: number;
+    pageSize: number;
+  }>;
+
+  /**
+   * 按应用维度统计订单（笔数/已支付笔数/已支付金额）。
+   * 与列表同过滤条件同口径，金额只统计已支付订单。
+   */
+  statsOrdersByDappid(options: {
+    dappid?: string;
+    priceKey?: string;
+    pkgId?: number;
+    payStatus?: number;
+    startTime?: number;
+    endTime?: number;
+  }): Promise<{
+    totalOrders: number;
+    paidOrders: number;
+    paidAmount: number;
+  }>;
 
   /**
    * 创建支付订单。
@@ -506,6 +693,18 @@ export interface IPayOperations {
     pkgType: PaymentPackageType,
     serviceAppid?: string,
     scene?: string,
+    recommender?: string,
+  ): Promise<IRenewPackageInfo[]>;
+
+  /**
+   * 查询指定推荐人在某应用下可推广的套餐。
+   * 该目录按推荐人等级筛选，不应用买家侧的自荐和首次付款校验。
+   */
+  listPromotablePackages(
+    pkgType: PaymentPackageType | 0,
+    serviceAppid: string,
+    scene?: string,
+    recommender?: string,
   ): Promise<IRenewPackageInfo[]>;
 
   /**
@@ -555,6 +754,58 @@ export interface IPayOperations {
    * @param packageId 套餐ID
    */
   deleteBusinessPackage(packageId: string): Promise<boolean>;
+
+  /** 查询当前账号是否可管理指定应用的推广比例。 */
+  getRecommenderAppPolicyAccess(
+    serviceAppid: string,
+  ): Promise<IRecommenderAppPolicyAccess>;
+
+  /** 查询指定应用的推广奖励比例配置。 */
+  listRecommenderAppPolicies(options: {
+    serviceAppid: string;
+    recommenderPubkey?: string;
+    recommenderLevel?: number;
+    pageNum?: number;
+    pageSize?: number;
+  }): Promise<{ list: IRecommenderAppPolicy[]; total: number }>;
+
+  /** 查询应用奖励策略可引用的推荐人等级目录。 */
+  listRecommenderLevelDefinitions(options: {
+    serviceAppid: string;
+    pageNum?: number;
+    pageSize?: number;
+  }): Promise<{ list: IRecommenderLevelDefinition[]; total: number }>;
+
+  /** Owner 或授权用户新增、更新指定应用的推广奖励比例。 */
+  upsertRecommenderAppPolicy(
+    input: IRecommenderAppPolicyInput,
+  ): Promise<boolean>;
+
+  /** Owner 或授权用户删除指定应用的推广奖励比例。 */
+  deleteRecommenderAppPolicy(
+    serviceAppid: string,
+    recommenderPubkey?: string,
+    recommenderLevel?: number,
+  ): Promise<boolean>;
+
+  /** Owner 查询指定应用的推广比例授权用户。 */
+  listRecommenderAppManagers(options: {
+    serviceAppid: string;
+    managerPubkey?: string;
+    pageNum?: number;
+    pageSize?: number;
+  }): Promise<{ list: IRecommenderAppManager[]; total: number }>;
+
+  /** Owner 为指定应用新增、更新推广比例授权用户。 */
+  upsertRecommenderAppManager(
+    input: IRecommenderAppManagerInput,
+  ): Promise<boolean>;
+
+  /** Owner 取消指定用户的推广比例管理权限。 */
+  deleteRecommenderAppManager(
+    serviceAppid: string,
+    managerPubkey: string,
+  ): Promise<boolean>;
 
   /**
    * 将当前页面标记为支付回跳页。

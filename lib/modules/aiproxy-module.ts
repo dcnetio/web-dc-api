@@ -6,9 +6,12 @@ import { DCModule, CoreModuleName } from "../common/module-system";
 import { createLogger } from "../util/logger";
 import {
   AIProxyAliyunRealtimeAudioSessionOptions,
+  AIProxyCallContext,
   AIProxyAliyunRealtimeVoiceSessionOptions,
   AIProxyConfig,
+  AIProxyMediaCallOptions,
   AIProxyRealtimeConfig,
+  AIProxyUsageResult,
   AIServiceUsage,
   AIProxyRealtimeAudioAuthInfo,
   AIProxyRealtimeAudioSessionOptions,
@@ -24,6 +27,7 @@ import {
 } from "../common/types/types";
 import { AIProxyManager } from "../implements/aiproxy/manager";
 import { AIProxyRealtimeAudioSession } from "../implements/aiproxy/realtime-audio-session";
+import { getAITaskStatusState } from "./aiproxy/task-status";
 import {
   AIProxyRealtimeVoiceSession,
   createAliyunRealtimeVoiceProtocolAdapter,
@@ -33,13 +37,49 @@ import {
   resolveRealtimeVoiceRuntime,
 } from "../implements/aiproxy/realtime-voice-session";
 import { AIProxyUserPermission } from "../common/constants";
+import {
+  buildDashScopeMediaRequestBody,
+  normalizeAIProxyMediaSource,
+} from "../implements/aiproxy/media-request";
 
 const logger = createLogger("KeyValueModule");
 const REALTIME_AUTH_MARKER_HEADER = "X-DC-Realtime-Auth";
 const REALTIME_AUTH_MARKER_VALUE = "1";
+const REALTIME_TOKEN_RETRY_DELAYS_MS = [500, 1000, 2000, 4000, 8000];
+
+const isTransientAccountPeerError = (error: unknown): boolean =>
+  /ErrConnectToAccountPeersFail|ErrNoDcPeerConnected|insufficient number of off-chain operations/i.test(
+    String((error as any)?.message || error || ""),
+  );
+
+const realtimeTokenRequestKey = (params: {
+  channelId?: string;
+  userId?: string;
+  reqBody?: Record<string, any>;
+  forceRefresh?: boolean;
+  appId?: string;
+  themeAuthor?: string;
+  configTheme?: string;
+  serviceName?: string;
+  headers?: Record<string, string>;
+}): string =>
+  JSON.stringify({
+    channelId: params.channelId || "",
+    userId: params.userId || "",
+    reqBody: params.reqBody || {},
+    forceRefresh: Boolean(params.forceRefresh),
+    appId: params.appId || "",
+    themeAuthor: params.themeAuthor || "",
+    configTheme: params.configTheme || "",
+    serviceName: params.serviceName || "",
+    headers: params.headers || {},
+  });
 
 import { IAICallConfig } from "../common/types/types";
-import { IAIProxyOperations } from "../../lib/interfaces/aiproxy-interface";
+import type {
+  AIProxyConfigReadOptions,
+  IAIProxyOperations,
+} from "../../lib/interfaces/aiproxy-interface";
 
 type ResolvedAICallConfig = {
   appId: string;
@@ -144,6 +184,7 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
   private aiProxyManager!: AIProxyManager;
   private initialized: boolean = false;
   private aiCallConfig: IAICallConfig | null = null;
+  private realtimeTokenRequests = new Map<string, Promise<any>>();
 
   /**
    * 初始化AI代理模块
@@ -254,7 +295,8 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
     appId: string,
     themeAuthor: string,
     configTheme: string,
-    vaccount?: string
+    vaccount?: string,
+    options?: AIProxyConfigReadOptions,
   ): Promise<
     [UserProxyCallConfig[] | null, AIProxyConfig[] | null, number, Uint8Array | null, Error | null]
   > {
@@ -264,7 +306,8 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
         appId,
         themeAuthor,
         configTheme,
-        vaccount
+        vaccount,
+        options,
       );
     } catch (error) {
       return Promise.resolve([null, null, 0, null, error as Error]);
@@ -292,7 +335,7 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
     appId: string,
     themeAuthor: string,
     configTheme: string
-  ): Promise<[usageServices: Record<string, AIServiceUsage> | null, error: Error | null]> {
+  ): Promise<[usage: AIProxyUsageResult | null, error: Error | null]> {
     try {
       this.assertInitialized();
       return this.aiProxyManager.GetUserOwnAIProxyUsage(
@@ -307,7 +350,7 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
 
   //AI相关代理的调用,包括代理与AI的通信或者与MCPServer的通信
   async DoAIProxyCall(
-    context: { signal?: AbortSignal },
+    context: AIProxyCallContext,
     reqBody: string,
     forceRefresh: boolean,
     onStreamResponse: OnStreamResponseType,
@@ -373,7 +416,13 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
       
       if (parsedObj !== null && typeof parsedObj === 'object') {
         const extractId = (obj: any) => {
-          if (taskIdField && obj[taskIdField] != null) return obj[taskIdField];
+          if (taskIdField) {
+            const configuredValue = taskIdField.split(".").reduce(
+              (value: any, key: string) => value?.[key],
+              obj,
+            );
+            if (configuredValue != null) return configuredValue;
+          }
           return obj.task_id ?? obj.taskId ?? obj.taskid ?? obj.job_id ?? obj.jobId ?? obj.id;
         };
 
@@ -384,6 +433,9 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
         }
         if (possibleTaskId == null && parsedObj.result != null && typeof parsedObj.result === 'object') {
             possibleTaskId = extractId(parsedObj.result);
+        }
+        if (possibleTaskId == null && parsedObj.output != null && typeof parsedObj.output === 'object') {
+          possibleTaskId = extractId(parsedObj.output);
         }
         if (possibleTaskId == null && Array.isArray(parsedObj.items) && parsedObj.items.length > 0 && typeof parsedObj.items[0] === 'object') {
             possibleTaskId = extractId(parsedObj.items[0]);
@@ -451,6 +503,13 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
       } else if (Array.isArray(node)) {
         node.forEach((item, index) => traverse(item, `${pathStr}[${index}]`));
       } else if (node !== null && typeof node === 'object') {
+        if (typeof node.b64_json === 'string' && node.b64_json.length > 0) {
+          const format = String(node.output_format ?? parsedObj?.output_format ?? '').toLowerCase();
+          const mime = format === 'jpeg' || format === 'jpg' || node.b64_json.startsWith('/9j/')
+            ? 'image/jpeg' : format === 'webp' || node.b64_json.startsWith('UklGR')
+              ? 'image/webp' : 'image/png';
+          result.imagelist.push({ [pathStr ? `${pathStr}.b64_json` : 'b64_json']: `data:${mime};base64,${node.b64_json}` });
+        }
         // Gemini / 多模态内联数据结构：{ inlineData: { mimeType, data } }
         // 或 snake_case { inline_data: { mime_type, data } }。
         // 生成的图片/视频/音频以「纯 base64」放在 data 字段（无 data: 前缀、无 http URL），
@@ -869,6 +928,14 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
                          options.onPollTick(pollResult.origin_result);
                      }
 
+                       const origin = pollResult.origin_result;
+                     const taskStatusState = getAITaskStatusState(origin);
+
+                     if (taskStatusState === "pending") {
+                       // 任务仍在排队/处理中，即使响应里回显了 URL 也不能提前取结果。
+                       return;
+                     }
+
                      // 完成检测核心逻辑：一旦检测到图片、视频或文档资源被成功提取出，则视为完成
                      // 注：audiolist 不参与完成判定（音频输入类任务可能在进行中回显输入音频 URL），
                      // 仅在下方内容下载触发条件中单独检查
@@ -878,7 +945,6 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
                           (pollResult.doclist && pollResult.doclist.length > 0);
 
                      // 辅助保障：某些接口提取不出URL，但显式声明成功
-                     const origin = pollResult.origin_result;
                      let isExplicitFinished = false;
                      let isExplicitFailed = false;
                      if (origin && typeof origin === 'object') {
@@ -1038,9 +1104,114 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
     });
   }
 
+  async GenerateAndPollMediaResource(
+    context: { signal?: AbortSignal },
+    options: AIProxyMediaCallOptions,
+    forceRefresh = false,
+  ): Promise<[any, Error | null]> {
+    try {
+      if (options.protocol !== "dashscope_media") {
+        return [null, new Error(`Unsupported AI media protocol: ${String(options.protocol)}`)];
+      }
+      if (options.requestAdapter !== "dashscope_messages_media") {
+        return [null, new Error(`Unsupported AI media request adapter: ${String(options.requestAdapter)}`)];
+      }
+      const maxImages = Math.max(1, options.inputPolicy?.maxImages ?? 5);
+      if (!Array.isArray(options.input.images) || options.input.images.length === 0) {
+        return [null, new Error("DashScope Media requires at least one image")];
+      }
+      if (options.input.images.length > maxImages) {
+        return [null, new Error(`DashScope Media accepts at most ${maxImages} images`)] ;
+      }
+
+      const imageSources = await Promise.all(
+        options.input.images.map((source) => normalizeAIProxyMediaSource(source, options.inputPolicy)),
+      );
+      const reqBody = buildDashScopeMediaRequestBody(
+        options.input.prompt,
+        imageSources,
+        options.parameters,
+      );
+      return this.GenerateAndPollAIResource(context, reqBody, forceRefresh, {
+        appId: options.appId,
+        themeAuthor: options.themeAuthor,
+        configTheme: options.configTheme,
+        submitServiceName: options.serviceName,
+        submitHeaders: options.headers,
+        submitPath: options.path,
+        submitModel: options.model,
+        isAsync: options.isAsync,
+        pollServiceName: options.pollServiceName || options.serviceName,
+        pollHeaders: options.pollHeaders,
+        pollPath: options.pollPath,
+        pollModel: options.pollModel,
+        pollIntervalMs: options.pollIntervalMs,
+        pollTimeoutMs: options.pollTimeoutMs,
+        taskIdField: options.taskIdField,
+        existingTaskId: options.existingTaskId,
+        expectedMediaType: options.expectedMediaType || "image",
+        buildPollReqBody: options.buildPollReqBody,
+        buildPollPath: options.buildPollPath,
+        onTaskSubmitted: options.onTaskSubmitted,
+        onPollTick: options.onPollTick,
+      });
+    } catch (error) {
+      return [null, error instanceof Error ? error : new Error(String(error))];
+    }
+  }
+
   /* 已删除 DoAIResourceGenerateAndEdit 接口 */
 
   async GetAliyunV3Token(params: {
+    channelId?: string;
+    userId?: string;
+    reqBody?: Record<string, any>;
+    forceRefresh?: boolean;
+    appId?: string;
+    themeAuthor?: string;
+    configTheme?: string;
+    serviceName?: string;
+    headers?: Record<string, string>;
+  }): Promise<[ { token: string,serviceAppId?: string, expiresAt?: number, expiresIn?: number } | null, Error | null ]> {
+    const requestKey = realtimeTokenRequestKey(params);
+    const existingRequest = this.realtimeTokenRequests.get(requestKey);
+    if (existingRequest) return existingRequest;
+
+    const request = (async () => {
+      for (let attempt = 0; ; attempt++) {
+        const result = await this.getAliyunV3TokenOnce(params);
+        const error = result[1];
+        const retryDelay = REALTIME_TOKEN_RETRY_DELAYS_MS[attempt];
+        if (
+          !error ||
+          !isTransientAccountPeerError(error) ||
+          retryDelay === undefined
+        ) {
+          return result;
+        }
+        logger.warn(
+          `实时 token 请求遇到账号节点暂不可用，${retryDelay}ms 后重试（${attempt + 1}/${REALTIME_TOKEN_RETRY_DELAYS_MS.length}）`,
+        );
+        await new Promise((resolve) => setTimeout(resolve, retryDelay));
+      }
+    })();
+    this.realtimeTokenRequests.set(requestKey, request);
+    void request.then(
+      () => {
+        if (this.realtimeTokenRequests.get(requestKey) === request) {
+          this.realtimeTokenRequests.delete(requestKey);
+        }
+      },
+      () => {
+        if (this.realtimeTokenRequests.get(requestKey) === request) {
+          this.realtimeTokenRequests.delete(requestKey);
+        }
+      },
+    );
+    return request;
+  }
+
+  private async getAliyunV3TokenOnce(params: {
     channelId?: string;
     userId?: string;
     reqBody?: Record<string, any>;

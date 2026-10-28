@@ -55,6 +55,49 @@ export const dial_timeout = 3000;
 // 直连指定节点（如编译服务器，走 WSS + TLS 握手）的拨号超时，
 // 比链上并行拨号的 dial_timeout 更宽松，避免弱网下握手未完成就超时。
 export const peer_dial_timeout = 10000;
+// WebRTC ICE 服务器。默认的 @libp2p/webrtc 内置 STUN（stun.l.google.com、
+// global.stun.twilio.com 等）在国内网络基本不可达，ICE 收集会一直卡住，
+// 表现为入站取 block 的 DataChannel "Blocks sent: 0" 写超时。
+// 这里显式覆盖为国内可达的 STUN，可通过 config.json 的 iceServers 追加 TURN。
+const _defaultStunUrls = [
+  "stun:stun.miwifi.com:3478",
+  "stun:stun.qq.com:3478",
+  "stun:turn.cloudflare.com:3478",
+  "stun:stun.l.google.com:19302",
+];
+export const iceServers: RTCIceServer[] =
+  (configInfo as any).iceServers?.length > 0
+    ? (configInfo as any).iceServers
+    : [{ urls: _defaultStunUrls }];
+export const rtcConfiguration: RTCConfiguration = {
+  iceServers,
+  iceCandidatePoolSize: 4,
+};
+// 连接心跳。libp2p 的 ConnectionMonitor 默认 abortConnectionOnPingFailure=true，
+// 一次 ping 超时就会 conn.abort() 掉整条连接上的所有流（AI 流、block 流一起死）。
+// 应用内本来就有按 peer 的存活探测，这里只保留 rtt 采样，不再授权它杀连接。
+export const connection_monitor_ping_interval = 30000;
+// 主动存活探测的超时。原值 3s，在大块传输造成队头阻塞时会把健康连接误判成
+// 半死，进而 hangUp 重连，反而放大抖动。
+export const liveness_ping_timeout = 10000;
+export const connection_monitor_min_timeout = 20000;
+export const connection_monitor_max_timeout = 60000;
+// 公网发布环境的对象传输首包/写入时间不能沿用本地节点的 10 秒阈值。
+// 节点重连、TLS/Relay 建链和浏览器后台限速都会让首个可写窗口超过 10 秒；
+// 过早中止会进一步触发 gRPC 连接驱逐，形成连续的 Write timeout/newStream failed。
+export const transfer_stream_open_timeout = 30000;
+export const transfer_stream_first_chunk_timeout = 30000;
+export const transfer_stream_idle_timeout = 60000;
+export const transfer_stream_write_timeout = 30000;
+// 关闭半开传输流时也必须有界；否则一次写入超时会把 muxer 流槽长期占住，
+// 后续 gRPC newStream 会在同一条连接上持续排队并最终 signal timed out。
+export const transfer_stream_close_timeout = 5000;
+// 传输闸门排队等待另一方向释放的最长累计时限。超过后不再死等，宁可让后台
+// 拉取/回推与前台 AI 长流短暂重叠，也不能让”拉取内容”无限期卡住。
+// 取 30s（与 transfer_stream_open_timeout 一致）：大多数 AI/蓝图 流在此期间
+// 自然结束；更短的值会在 AI 流仍在进行时触发并行传输，反而制造主线程和
+// muxer 负载（表现为 Chrome [Violation] message handler took <N>ms）。
+export const transfer_gate_wait_timeout = 30000;
 export const keyExpire = 60 * 60 * 24; // setcachekey 过期时间默认一天
 export const OffChainOpTimes = 20000; // 链下操作次数
 export const OffChainSpaceLimit = 1024 * 1024 * 10; // 评论空间下限10m

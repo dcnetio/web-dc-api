@@ -34,13 +34,30 @@ import { SeekableFileStream } from "./seekableFileStream";
 import { AccountClient } from "../account/client";
 import { DCContext } from "../../../lib/interfaces/DCContext";
 import { multiaddr, Multiaddr } from "@multiformats/multiaddr";
+import * as dagPb from "@ipld/dag-pb";
+import { createAbortController } from "../../common/abort";
 
 const NonceBytes = 12;
 const TagBytes = 16;
 const dcFileHead = "$$dcfile$$";
 const chunkSize = 3 * 1024 * 1024; // 3MB chunks
+
+// DAG 预取参数，见 prefetchFileDag 的说明。
+const dagBlockConcurrency = 3;
+// 根块单独用短超时：根块没到什么都开始不了，没必要陪着它等满空闲超时。
+const dagRootTimeoutMs = 5000;
+const dagRootAttempts = 4;
+// 子块的单次超时要明显宽于根块：此时连接已经验证过，慢通常是真的在传，而 bitswap
+// 没有块内断点续传——超时重来会丢掉已传的部分。弱网下 256KB 块本来就要十几秒，
+// 卡太紧就会出现「怎么刷都拉不下来」。整体上限交给外层 60s 空闲超时，它每收到一个
+// 块就重置，所以「有进展」时不会被这里的重试预算掐断。
+const dagChildTimeoutMs = 25000;
+const dagChildAttempts = 3;
+// 重试之间要等一下：块 broker 全失败时（LoadBlockFailedError）是立刻返回的，
+// 不退避的话几次重试会在同一毫秒内烧完，等于没重试。
+const dagRetryBackoffMs = 600;
 // 创建一个可以取消的信号
-const controller = new AbortController();
+const controller = createAbortController();
 const { signal } = controller;
 
 // 错误定义
@@ -57,7 +74,17 @@ export const Errors = {
   ErrNoNeedUpload: new FileError("no need upload"),
   ErrPublicKeyIsNull: new FileError("publickey is null"),
   ErrBuildServerConnect: new FileError("build server connect error"),
+  ErrCidIsNull: new FileError("cid is null"),
+  ErrDcNodeNotInitialized: new FileError("dcNodeClient is not initialized"),
+  ErrUploadAborted: new FileError("upload aborted"),
 };
+
+/** 调用方已放弃这次上传时抛出，用来把各层的 await 一路解开 */
+function throwIfAborted(signal?: AbortSignal) {
+  if (signal?.aborted) {
+    throw Errors.ErrUploadAborted;
+  }
+}
 
 export interface MediaController {
   restart(): {
@@ -98,11 +125,13 @@ export class FileManager {
     type: number,
     oid: string,
     maxRetries: number = 1,
+    signal?: AbortSignal,
   ): Promise<void> {
     let attempt = 0;
     let lastError: unknown = null;
 
     while (attempt <= maxRetries) {
+      throwIfAborted(signal);
       try {
         await this.dc.createTransferStream(
           this.dcNodeClient.libp2p,
@@ -110,6 +139,7 @@ export class FileManager {
           nodeAddr,
           type,
           oid,
+          { signal },
         );
         return;
       } catch (error) {
@@ -120,8 +150,11 @@ export class FileManager {
         }
 
         try {
-          await this.dc.connectToPeerWithAddr(nodeAddr.toString());
+          await this.dc.connectToPeerWithAddr(nodeAddr.toString(), { signal });
         } catch (reconnectError) {
+          if (signal?.aborted) {
+            throwIfAborted(signal);
+          }
           console.warn("createTransferStream reconnect failed:", reconnectError);
         }
       }
@@ -171,6 +204,7 @@ export class FileManager {
     resumeState = { offset: 0, chunkHashes: [] },
     pubkeyBytes?: Uint8Array,
     symKey?: SymmetricKey | null,
+    signal?: AbortSignal,
   ): Promise<CID | null> {
     const fs = unixfs(this.dcNodeClient);
 
@@ -182,10 +216,8 @@ export class FileManager {
     // 创建符合流式接口的内容生成器
     const contentStream = async function* () {
       while (offset < file.size) {
-        // // 检查取消信号（需要补充signal参数）
-        // if (_this.signal?.aborted) {
-        //   throw new AbortError('Upload cancelled')
-        // }
+        // 检查取消信号：调用方已经放弃时不要再读下一块，也不要再往节点写
+        throwIfAborted(signal);
 
         // 读取分块
         const chunk = file.slice(offset, offset + chunkSize);
@@ -215,6 +247,7 @@ export class FileManager {
       rawLeaves: false,
       leafType: "file",
       shardSplitThresholdBytes: 256 * 1024,
+      signal,
     });
     return cid;
   }
@@ -245,7 +278,11 @@ export class FileManager {
     enkey: string,
     onUpdateTransmitSize: (status: UploadStatus, size: number) => void,
     vaccount?: string,
+    signal?: AbortSignal,
   ): Promise<[string | null, Error | null]> {
+    if (signal?.aborted) {
+      return [null, Errors.ErrUploadAborted];
+    }
     if (!this.connectedDc?.client) {
       return [null, Errors.ErrNoDcPeerConnected];
     }
@@ -273,6 +310,9 @@ export class FileManager {
         //等待绑定信息上链,最多等待20秒
         let waitCount = 0;
         while (true) {
+          if (signal?.aborted) {
+            return [null, Errors.ErrUploadAborted];
+          }
           if (await this.isAccessPeerIdBinded()) {
             break;
           }
@@ -303,6 +343,7 @@ export class FileManager {
         { offset: 0, chunkHashes: [] },
         pubkeyBytes,
         symKey,
+        signal,
       );
       if (!cid) {
         return [resCid, Errors.ErrNoFileChose];
@@ -313,8 +354,12 @@ export class FileManager {
       const timeoutId = setTimeout(() => {
         controller.abort();
       }, 60000);
+      // 外部放弃时一并中断 stat，否则这里还会自己等满 60 秒
+      const onExternalAbort = () => controller.abort();
+      signal?.addEventListener("abort", onExternalAbort);
       let stats;
       try {
+        throwIfAborted(signal);
         // @ts-ignore
         stats = await fs.stat(cid.toString(), {
           signal: controller.signal,
@@ -322,6 +367,7 @@ export class FileManager {
         });
       } finally {
         clearTimeout(timeoutId);
+        signal?.removeEventListener("abort", onExternalAbort);
       }
       const dagFileSize = stats.dagSize ? Number(stats.dagSize) : 0;
       const fileClient = new FileClient(
@@ -332,6 +378,13 @@ export class FileManager {
       let resStatus = 0;
       let resFlag = false;
       let resError: Error | null = null;
+      // storeFile 是一条 server-streaming 的 gRPC 流，一直占着 libp2p 上的流槽位。
+      // 调用方（上层的响应超时）放弃时必须把这条流一起取消，否则超时的上传会把槽位
+      // 一直占到节点那边自己收尾——并发上传几次之后就没有可用流了。
+      // 监听器不在返回时摘掉：storeFile 的流在 addFile 返回之后还在继续推进度
+      // （上层正是靠它拿到 OK 才算上传完成），这之后才超时的调用同样要能收掉它。
+      const storeController = new AbortController();
+      signal?.addEventListener("abort", () => storeController.abort());
       fileClient.storeFile(
         dagFileSize,
         blockHeight ? blockHeight : 0,
@@ -346,9 +399,14 @@ export class FileManager {
           resFlag = true;
           resError = error;
         },
+        storeController.signal,
       );
       //等待storeRes 为true
       while (!resFlag) {
+        if (signal?.aborted) {
+          // 监听器已经 abort 过 storeController，这里只负责把调用方放出去
+          return [null, Errors.ErrUploadAborted];
+        }
         await sleep(100);
       }
       if (resError) {
@@ -366,7 +424,13 @@ export class FileManager {
         return [null, Errors.ErrNoNeedUpload];
       }
       //创建文件主动上报流
-      await this.createTransferStreamWithRetry(nodeAddr, BrowserType.File, resCid);
+      await this.createTransferStreamWithRetry(
+        nodeAddr,
+        BrowserType.File,
+        resCid,
+        1,
+        signal,
+      );
     } catch (error) {
       console.warn("=========stream close", error);
       throw error;
@@ -775,45 +839,30 @@ export class FileManager {
 
   private fileToStream(file: File, enkey: string): ReadableStream<Uint8Array> {
     const symKey = enkey ? SymmetricKey.fromString(enkey) : null;
-    const { readable, writable } = new TransformStream<
-      Uint8Array,
-      Uint8Array
-    >();
-    const writer = writable.getWriter();
-    const fileReader = new FileReader();
     const chunkSize = 3 << 20; // 3MB chunks
     let offset = 0;
-    const processFile = async () => {
-      try {
-        while (offset < file.size) {
-          // Read chunk
-          const chunk = file.slice(offset, offset + chunkSize);
-          const buffer = await new Promise<ArrayBuffer>((resolve, reject) => {
-            fileReader.onload = () => resolve(fileReader.result as ArrayBuffer);
-            fileReader.onerror = reject;
-            fileReader.readAsArrayBuffer(chunk);
-          });
-          const content = new Uint8Array(buffer);
-          // Encrypt if needed
-          if (symKey && file.name !== "dc_ownuser") {
-            const encrypted = await symKey.encrypt(content);
-            await writer.write(encrypted);
-          } else {
-            await writer.write(content);
-          }
-          offset += chunkSize;
+
+    return new ReadableStream<Uint8Array>({
+      async pull(streamController) {
+        if (offset >= file.size) {
+          streamController.close();
+          return;
         }
-      } catch (error) {
-        console.warn("Error processing file:", error);
-      } finally {
-        await writer.close();
-      }
-    };
-    // Start processing the file
-    processFile().catch((error) => {
-      console.warn("Error in file processing:", error);
+
+        try {
+          const chunk = file.slice(offset, offset + chunkSize);
+          const content = new Uint8Array(await chunk.arrayBuffer());
+          const output =
+            symKey && file.name !== "dc_ownuser"
+              ? await symKey.encrypt(content)
+              : content;
+          offset += chunkSize;
+          streamController.enqueue(output);
+        } catch (error) {
+          streamController.error(error);
+        }
+      },
     });
-    return readable;
   }
   /**
    * Counts all blocks recursively in a directory structure
@@ -1117,8 +1166,8 @@ export class FileManager {
    * 获取文件夹下的所有文件,包括内容（支持多级目录递归）
    * @param cid 根目录的CID
    * @param decryptKey 解密密钥
-   * @param recursive 是否递归获取子目录，默认false（保持向后兼容）
-   * @returns 文件列表：[{Name:文件或目录名，Type：0-文件 1-目录，Size：大小，Hash：文件或目录cid，Path：完整路径}]
+   * @param recursive 是否递归获取子目录，默认true
+   * @returns 文件列表；Size 为 UnixFS 存储字节数（目录为0，加密文件包含分块开销）
    */
   async getFolderFileListWithContent(
     cid: string,
@@ -1147,11 +1196,15 @@ export class FileManager {
         }
       } catch (error) {
         console.warn("Error connecting to peer:", error);
+        return [
+          null,
+          error instanceof Error ? error : new Error(String(error)),
+        ];
       }
     }
     const [fileList, err] = await this.getFolderFileList(
       cid,
-      cidNeedConnect.NOT_NEED,
+      peerAddr ? cidNeedConnect.NOT_NEED : cidNeedConnect.NEED,
       recursive,
     );
     if (err || !fileList) return [null, err];
@@ -1180,8 +1233,8 @@ export class FileManager {
    * 获取文件夹下的文件列表（支持多级目录递归）
    * @param cid 根目录的CID
    * @param flag 是否需要连接节点
-   * @param recursive 是否递归获取子目录，默认false（保持向后兼容）
-   * @returns 返回JSON格式的文件列表：[{Name:文件或目录名，Type：0-文件 1-目录，Size：大小，Hash：文件或目录cid，Path：完整路径}]
+   * @param recursive 是否递归获取子目录，默认true
+   * @returns 文件列表；Size 为 UnixFS 存储字节数（目录为0，加密文件包含分块开销）
    */
   async getFolderFileList(
     cid: string,
@@ -1220,57 +1273,67 @@ export class FileManager {
         Content?: Uint8Array; // 可选内容字段，用于存储文件内容
       }> = [];
 
+      // 整次递归共享无活动超时；子目录有进展时也会续期，避免父目录误超时。
+      const controller = new AbortController();
+      let timeoutId = setTimeout(() => controller.abort(), 60000);
+      const resetTimeout = () => {
+        clearTimeout(timeoutId);
+        timeoutId = setTimeout(() => controller.abort(), 60000);
+      };
+
       // 递归获取目录内容的内部函数
       const traverseDirectory = async (
         dirCid: CID,
         currentPath: string = "",
       ) => {
-        // 遍历当前目录内容
-        const controller = new AbortController();
-        // 增加默认超时时间到60s，适应移动端网络
-        let timeoutId = setTimeout(() => controller.abort(), 60000);
-        const resetTimeout = () => {
-          clearTimeout(timeoutId);
-          timeoutId = setTimeout(() => controller.abort(), 60000);
-        };
-
-        try {
-          // @ts-ignore
-          for await (const entry of fs.ls(dirCid.toString(), {
-            signal: controller.signal,
-          })) {
-            resetTimeout();
-            const { name, cid, type } = entry as any;
-            if (name === "." || name === ".." || name === "dc_ownuser") {
-              continue; // 跳过当前目录和上级目录
-            }
-            // 构建完整路径
-            const fullPath = currentPath ? `${currentPath}/${name}` : name;
-
-            // 构造文件信息对象
-            const fileInfo = {
-              Name: name,
-              Type: type === "directory" ? 1 : 0, // 0-文件 1-目录
-              Size: 0,
-              Hash: cid.toString(),
-              Path: fullPath,
-            };
-
-            fileNodes.push(fileInfo);
-
-            // 如果是目录且需要递归，则继续遍历子目录
-            if (type === "directory" && recursive) {
-              await traverseDirectory(cid, fullPath);
-            }
+        for await (const entry of fs.ls(dirCid, {
+          signal: controller.signal,
+        })) {
+          resetTimeout();
+          const { name, cid: entryCid } = entry;
+          if (name === "." || name === ".." || name === "dc_ownuser") {
+            continue; // 跳过当前目录和上级目录
           }
-        } finally {
-          if (timeoutId) clearTimeout(timeoutId);
+
+          // Helia 的 ls 条目只保证包含 cid/name/path，类型和大小需通过 stat 获取。
+          const stats = await fs.stat(entryCid, {
+            signal: controller.signal,
+          });
+          resetTimeout();
+          const isDirectory = stats.type === "directory";
+          if (stats.size > BigInt(Number.MAX_SAFE_INTEGER)) {
+            throw new Error(`UnixFS 文件过大，无法安全表示大小: ${name}`);
+          }
+
+          // 构建完整路径
+          const fullPath = currentPath ? `${currentPath}/${name}` : name;
+
+          // 构造文件信息对象
+          const fileInfo = {
+            Name: name,
+            Type: isDirectory ? 1 : 0, // 0-文件 1-目录
+            // UnixFS 目录本身没有可用的内容大小；文件返回存储字节数。
+            Size: isDirectory ? 0 : Number(stats.size),
+            Hash: entryCid.toString(),
+            Path: fullPath,
+          };
+
+          fileNodes.push(fileInfo);
+
+          // 如果是目录且需要递归，则继续遍历子目录
+          if (isDirectory && recursive) {
+            await traverseDirectory(entryCid, fullPath);
+          }
         }
       };
 
       // 开始遍历
-      await traverseDirectory(id);
-      return [fileNodes, null];
+      try {
+        await traverseDirectory(id);
+        return [fileNodes, null];
+      } finally {
+        clearTimeout(timeoutId);
+      }
     } catch (error) {
       console.warn("获取文件夹列表失败:", error);
       return [null, error instanceof Error ? error : new Error(String(error))];
@@ -1324,28 +1387,60 @@ export class FileManager {
     peerAddr: string,
     options?: { signal?: AbortSignal; forceReconnect?: boolean },
   ): Promise<[Uint8Array | null, Error | null]> => {
+    let releaseTransport: (() => void) | undefined;
+    let providerAddr: Multiaddr | undefined;
     try {
+      // 构建产物拉取直接影响当前预览，按前台传输登记。否则 production 中更快的
+      // effect/worker 会让它与 ThreadDB push、区块回推同时挤同一个 Helia/libp2p
+      // 节点；连续 abort Bitswap 请求后往往只有整页刷新重建 Helia 才恢复。
+      releaseTransport = await this.dc.acquireForegroundTransport(
+        options?.signal,
+      );
       // 建立链接：连接失败必须快速失败，不能带着未连接状态去拉取
       try {
         const nodeAddr = await this.dc?.connectToPeerWithAddr(peerAddr, {
           forceReconnect: options?.forceReconnect,
+          signal: options?.signal,
         });
         if (!nodeAddr) {
           return [null, Errors.ErrBuildServerConnect];
         }
+        providerAddr = nodeAddr;
       } catch (error) {
-        console.warn("Error connecting to build server:", error);
-        return [null, Errors.ErrBuildServerConnect];
+        if (!options?.signal?.aborted) {
+          console.warn("Error connecting to build server:", error);
+        }
+        return [
+          null,
+          options?.signal?.aborted
+            ? new FileError("get file from dc aborted")
+            : Errors.ErrBuildServerConnect,
+        ];
       }
-      const fileContent = await this.getFileFromDcContent(
+      // 走会抛错的实现：调用方需要区分「块拉不到」「超时」「主动取消」，
+      // 老的 getFileFromDcContent 会把它们都吞成 null，返回 [null, null]。
+      const fileContent = await this.fetchFileFromDcContent(
         cid,
         decryptKey,
         false,
         options?.signal,
+        providerAddr,
       );
       return [fileContent, null];
     } catch (error: any) {
-      return [null, error];
+      // 调用方自己取消（切换预览、点刷新、重试前中止上一次）是预期路径，
+      // 按 warn 打出来会和真正拉不到块的故障混在一起，无法排查。
+      if (!options?.signal?.aborted) {
+        console.warn("getFileFromDcWithPeerAddr error", error, "cid:", cid);
+      }
+      return [
+        null,
+        error instanceof Error
+          ? error
+          : new FileError(`get file from dc failed: ${String(error)}`),
+      ];
+    } finally {
+      releaseTransport?.();
     }
   };
 
@@ -1356,169 +1451,524 @@ export class FileManager {
     externalSignal?: AbortSignal,
   ): Promise<Uint8Array | null> => {
     try {
-      // 1. 验证 dcNodeClient
-      if (!this.dcNodeClient) {
-        console.warn("getFileFromDcContent: dcNodeClient is not initialized");
-        return null;
-      }
-
-      // 2. 验证 cid 参数
-      if (!cid) {
-        console.warn("getFileFromDcContent: cid is null or undefined");
-        return null;
-      }
-
-      // 3. 解析 CID
-      let cidObj: CID;
-      try {
-        // 首先检查是否已经是 CID 对象
-        const asCID = CID.asCID(cid);
-        if (asCID) {
-          cidObj = asCID;
-        } else if (typeof cid === "string") {
-          // 清理字符串并解析
-          const cleanCid = cid.trim();
-          if (!cleanCid) {
-            console.warn(
-              "getFileFromDcContent: cid is empty string after trim",
-            );
-            return null;
-          }
-          cidObj = CID.parse(cleanCid);
-        } else {
-          console.warn(
-            "getFileFromDcContent: invalid cid type",
-            "type:",
-            typeof cid,
-            "value:",
-            cid,
-          );
-          return null;
-        }
-      } catch (parseError) {
-        console.warn(
-          "getFileFromDcContent: CID parse failed",
-          "error:",
-          parseError,
-          "cid:",
-          cid,
-        );
-        return null;
-      }
-
-      // 4. 获取文件流
-      const fs = unixfs(this.dcNodeClient);
-      let stream: any;
-      const controller = new AbortController();
-      let timeoutId: any;
-      const resetTimeout = () => {
-        if (timeoutId) clearTimeout(timeoutId);
-        timeoutId = setTimeout(() => {
-          controller.abort();
-          console.warn("getFileFromDcContent: timeout fetching cid", cid);
-        }, 60000);
-      };
-
-      // 外部超时/取消信号联动：外层 abort 时真正中断底层 cat，避免“僵尸拉取”占用连接
-      if (externalSignal) {
-        if (externalSignal.aborted) {
-          controller.abort();
-        } else {
-          externalSignal.addEventListener("abort", () => controller.abort(), {
-            once: true,
-          });
-        }
-      }
-
-      try {
-        resetTimeout();
-        // 兼容处理：转换为字符串传入，解决 multiformats/cid 版本不一致导致的 instanceof 检查失败问题
-        // @ts-ignore
-        stream = fs.cat(cidObj.toString(), { signal: controller.signal });
-      } catch (catError) {
-        clearTimeout(timeoutId);
-        console.warn(
-          "getFileFromDcContent: fs.cat failed",
-          "error:",
-          catError,
-          "cid:",
-          cidObj.toString(),
-        );
-        return null;
-      }
-
-      let waitBuffer = new Uint8Array(0);
-      const fileChunks: Uint8Array[] = [];
-      let headDealed = false;
-
-      const encryptextLen = (3 << 20) + NonceBytes + TagBytes;
-      const headerLen = 32;
-
-      try {
-        for await (const chunk of stream) {
-          resetTimeout();
-          waitBuffer = mergeUInt8Arrays(waitBuffer, chunk) as any;
-
-          // 1. 处理头部 (仅处理一次)
-          if (!headDealed && !folderFlag) {
-            if (waitBuffer.length >= headerLen) {
-              // 检查头部标识 $$dcfile$$
-              const isDcFile = compareByteArrays(
-                waitBuffer.subarray(0, 10),
-                new TextEncoder().encode("$$dcfile$$"),
-              );
-
-              if (isDcFile) {
-                // 是标准头部，移除32字节头部
-                waitBuffer = waitBuffer.subarray(headerLen);
-              }
-              // 标记头部已处理
-              headDealed = true;
-            } else {
-              // 数据不足以判断头部，继续读取下一块
-              continue;
-            }
-          }
-
-          // 2. 处理内容分块解密
-          while (waitBuffer.length >= encryptextLen) {
-            const encryptBuffer = waitBuffer.subarray(0, encryptextLen);
-            waitBuffer = waitBuffer.subarray(encryptextLen);
-
-            if (decryptKey) {
-              const decrypted = await decryptContent(encryptBuffer, decryptKey);
-              fileChunks.push(decrypted);
-            } else {
-              fileChunks.push(encryptBuffer);
-            }
-          }
-        }
-
-        // 3. 处理剩余数据
-        if (waitBuffer.length > 0) {
-          if (decryptKey) {
-            const decrypted = await decryptContent(waitBuffer, decryptKey);
-            fileChunks.push(decrypted);
-          } else {
-            fileChunks.push(waitBuffer);
-          }
-        }
-
-        return concatenateUint8Arrays(...fileChunks);
-      } finally {
-        if (timeoutId) clearTimeout(timeoutId);
-        controller.abort();
-        if (stream && typeof stream.return === "function") {
-          try {
-            await stream.return();
-          } catch (closeError) {
-            console.warn("getFileFromDcContent: stream close failed", closeError);
-          }
-        }
-      }
+      return await this.fetchFileFromDcContent(
+        cid,
+        decryptKey,
+        folderFlag,
+        externalSignal,
+      );
     } catch (error) {
       console.warn("getFileFromDcContent error", error);
       return null;
+    }
+  };
+
+  /**
+   * 预取整棵 unixfs DAG 到本地 blockstore：先拿根块，再逐层拉子块。
+   *
+   * 直接交给 fs.cat 有三个问题，预览产物（十几 MB 的单文件）上全会踩到：
+   * 1) exporter 的 walkDAG 用 it-parallel 且没传 blockReadConcurrency，默认并发是
+   *    Infinity——一个 15MB 的文件会一次性向同一个节点 want 60 个块，全挤在一条
+   *    yamux 连接上队头阻塞；
+   * 2) 根块拿不到时只能一路挂到 60s 空闲超时，可根块没到根本什么都开始不了；
+   * 3) 任意一块出错，整个流被 end 掉，已到的块虽然还在 blockstore 里，
+   *    整次遍历仍要从头再走一遍。
+   *
+   * 这里只负责把块搬进本地 blockstore，字节拼装仍旧交给 fs.cat（那时它读到的全是
+   * 本地块，不再发起网络请求），所以不必复刻 unixfs 的分块语义，顺着 dag-pb 的
+   * Links 走即可。
+   *
+   * 块持久化在 IDBBlockstore 里，中途失败后上层重试会跳过已经拿到的块，
+   * 天然就是「只重拉没成功的那块」。
+   */
+  private async prefetchFileDag(
+    rootCid: CID,
+    signal: AbortSignal,
+    onProgress?: () => void,
+    providerAddr?: Multiaddr,
+  ): Promise<void> {
+    const blockstore = this.dcNodeClient?.blockstore;
+    if (!blockstore) {
+      throw Errors.ErrDcNodeNotInitialized;
+    }
+
+    // 只用于排障：块数少却很慢说明是链路问题，块数多说明产物本身太大。
+    let fetched = 0;
+    let reused = 0;
+
+    // 把父 signal 的取消传导到子 controller，返回解绑函数。
+    const linkAbort = (
+      parent: AbortSignal,
+      child: AbortController,
+    ): (() => void) => {
+      const onAbort = () => child.abort();
+      if (parent.aborted) {
+        child.abort();
+      } else {
+        parent.addEventListener("abort", onAbort, { once: true });
+      }
+      return () => parent.removeEventListener("abort", onAbort);
+    };
+
+    // 可被取消的等待，用于重试退避。
+    const delay = (ms: number, abortSignal: AbortSignal): Promise<void> =>
+      new Promise<void>((resolve) => {
+        if (abortSignal.aborted) {
+          resolve();
+          return;
+        }
+        const done = () => {
+          clearTimeout(timer);
+          abortSignal.removeEventListener("abort", done);
+          resolve();
+        };
+        const timer = setTimeout(done, ms);
+        abortSignal.addEventListener("abort", done, { once: true });
+      });
+
+    const loadBlock = async (
+      target: CID,
+      timeoutMs: number,
+      attempts: number,
+      role: string,
+      abortSignal: AbortSignal,
+    ): Promise<Uint8Array> => {
+      // blockstore.get 返回的是 AwaitIterable（块可能分片产出），要先收拢成字节。
+      const readBlock = async (
+        blockSignal: AbortSignal,
+        useProviderSession: boolean,
+      ): Promise<Uint8Array> => {
+        const sessionBlockstore =
+          useProviderSession && providerAddr
+            ? blockstore.createSession(target, {
+                providers: [providerAddr],
+                minProviders: 1,
+                maxProviders: 1,
+                signal: blockSignal,
+              })
+            : undefined;
+        try {
+          return await iterableToUint8Array(
+            (sessionBlockstore ?? blockstore).get(target, {
+              signal: blockSignal,
+            }) as AsyncIterable<Uint8Array>,
+          );
+        } finally {
+          sessionBlockstore?.close();
+        }
+      };
+
+      // 已经落到本地的块直接读：上一次失败留下的进度就是在这里被复用的，
+      // 「只重拉没成功的那块」靠的是这一步，不必再走超时/重试那套。
+      let isLocal = false;
+      try {
+        isLocal = await blockstore.has(target, { signal: abortSignal });
+      } catch (hasError) {
+        isLocal = false;
+      }
+      if (isLocal) {
+        try {
+          const block = await readBlock(abortSignal, false);
+          reused += 1;
+          return block;
+        } catch (localError) {
+          // 本地读失败（IDB 被清理、块损坏）不能让整棵树失败，退回网络路径重取。
+          console.warn(
+            "prefetchFileDag: local block unreadable, refetching",
+            "cid:",
+            target.toString(),
+            "error:",
+            localError,
+          );
+          try {
+            await blockstore.delete(target, { signal: abortSignal });
+          } catch (deleteError) {
+            console.warn(
+              "prefetchFileDag: failed to remove unreadable local block",
+              "cid:",
+              target.toString(),
+              "error:",
+              deleteError,
+            );
+          }
+        }
+      }
+
+      let lastError: unknown;
+      for (let attempt = 1; attempt <= attempts; attempt++) {
+        if (abortSignal.aborted) {
+          throw new FileError(`fetch dag aborted: ${rootCid.toString()}`);
+        }
+        // 每次尝试自己一个超时；外层取消时一并中断。
+        const attemptController = new AbortController();
+        const detachAttempt = linkAbort(abortSignal, attemptController);
+        const timer = setTimeout(() => attemptController.abort(), timeoutMs);
+        try {
+          const block = await readBlock(attemptController.signal, true);
+          // 有进展就给上层的空闲计时器续期，避免慢但在动的传输被误判超时。
+          fetched += 1;
+          onProgress?.();
+          return block;
+        } catch (error) {
+          lastError = error;
+          console.warn(
+            `prefetchFileDag: ${role} block failed`,
+            "cid:",
+            target.toString(),
+            "attempt:",
+            attempt,
+            "error:",
+            error,
+          );
+        } finally {
+          clearTimeout(timer);
+          detachAttempt();
+        }
+        if (attempt < attempts && !abortSignal.aborted) {
+          await delay(dagRetryBackoffMs * attempt, abortSignal);
+        }
+      }
+      throw new FileError(
+        `fetch dag ${role} block failed after ${attempts} attempts: ${target.toString()} (${
+          lastError instanceof Error ? lastError.message : String(lastError)
+        })`,
+      );
+    };
+
+    // 只有 dag-pb 节点才有子链接，raw 块就是内容本身。
+    const linksOf = (cid: CID, block: Uint8Array): dagPb.PBLink[] => {
+      if (cid.code !== dagPb.code) {
+        return [];
+      }
+      try {
+        return dagPb.decode(block).Links;
+      } catch (decodeError) {
+        console.warn(
+          "prefetchFileDag: decode dag-pb failed, treated as leaf",
+          "cid:",
+          cid.toString(),
+          "error:",
+          decodeError,
+        );
+        return [];
+      }
+    };
+
+    // 同一个块可能被多处引用（目录里重复文件、相同分块），只走一次。
+    const seen = new Set<string>([rootCid.toString()]);
+    const collectLinks = (links: dagPb.PBLink[], into: CID[]): void => {
+      for (const link of links) {
+        const key = link.Hash.toString();
+        if (seen.has(key)) {
+          continue;
+        }
+        seen.add(key);
+        into.push(link.Hash);
+      }
+    };
+
+    const rootBlock = await loadBlock(
+      rootCid,
+      dagRootTimeoutMs,
+      dagRootAttempts,
+      "root",
+      signal,
+    );
+
+    const rootLinks = linksOf(rootCid, rootBlock);
+    // 目录节点的 link 都带 Name（文件名），文件分块的 link 是匿名的。调用方把目录
+    // CID 当文件传进来时（getFile 用错），预取整棵目录树只是白等几十秒——交回
+    // fs.cat，让它按「这不是文件」立刻报错。
+    if (rootLinks.some((link) => (link.Name ?? "") !== "")) {
+      console.warn(
+        "prefetchFileDag: root looks like a directory, skip prefetch",
+        "cid:",
+        rootCid.toString(),
+      );
+      return;
+    }
+
+    // 逐层推进：层内并发有上限，层间要等上一层把链接解析出来。kubo 默认 256KB
+    // 分块、单节点最多 174 个 link，44MB 以下都是「根 + 叶子」一层，所以预览
+    // 产物走到这里就是「先根后子」。
+    const level0: CID[] = [];
+    collectLinks(rootLinks, level0);
+    let level: CID[] = level0;
+    while (level.length > 0) {
+      const currentLevel = level;
+      const nextLevel: CID[] = [];
+      let cursor = 0;
+      const failures: unknown[] = [];
+
+      const worker = async (): Promise<void> => {
+        while (cursor < currentLevel.length && !signal.aborted) {
+          const childCid = currentLevel[cursor];
+          cursor += 1;
+          if (!childCid) {
+            continue;
+          }
+          try {
+            const block = await loadBlock(
+              childCid,
+              dagChildTimeoutMs,
+              dagChildAttempts,
+              "child",
+              signal,
+            );
+            collectLinks(linksOf(childCid, block), nextLevel);
+          } catch (error) {
+            failures.push(error);
+          }
+        }
+      };
+
+      await Promise.all(
+        Array.from(
+          { length: Math.min(dagBlockConcurrency, currentLevel.length) },
+          () => worker(),
+        ),
+      );
+      if (failures.length > 0) {
+        throw failures[0];
+      }
+      level = nextLevel;
+    }
+
+    console.debug(
+      "prefetchFileDag: done",
+      "cid:",
+      rootCid.toString(),
+      "fetched:",
+      fetched,
+      "reused:",
+      reused,
+    );
+  }
+
+  // 真正的拉取实现：失败必须抛出真实原因（helia 的 LoadBlockFailedError、空闲超时、
+  // CID 非法等）。老实现把这些统一 catch 成 null，调用方只能拿到 [null, null]，
+  // 既分不清「块拉不到」和「连接断了」，上层也只能合成一条空错误文案。
+  // getFileFromDcContent 保留「失败返回 null」的旧语义给已有调用方，
+  // 需要错误原因的走这个方法（如 getFileFromDcWithPeerAddr）。
+  fetchFileFromDcContent = async (
+    cid: string,
+    decryptKey: string,
+    folderFlag?: boolean,
+    externalSignal?: AbortSignal,
+    providerAddr?: Multiaddr,
+  ): Promise<Uint8Array> => {
+    // 1. 验证 dcNodeClient
+    if (!this.dcNodeClient) {
+      throw Errors.ErrDcNodeNotInitialized;
+    }
+
+    // 2. 验证 cid 参数
+    if (!cid) {
+      throw Errors.ErrCidIsNull;
+    }
+
+    // 3. 解析 CID
+    let cidObj: CID;
+    try {
+      // 首先检查是否已经是 CID 对象
+      const asCID = CID.asCID(cid);
+      if (asCID) {
+        cidObj = asCID;
+      } else if (typeof cid === "string") {
+        // 清理字符串并解析
+        const cleanCid = cid.trim();
+        if (!cleanCid) {
+          throw Errors.ErrCidIsNull;
+        }
+        cidObj = CID.parse(cleanCid);
+      } else {
+        throw new FileError(`invalid cid type: ${typeof cid}`);
+      }
+    } catch (parseError) {
+      if (parseError instanceof FileError) {
+        throw parseError;
+      }
+      throw new FileError(
+        `cid parse failed: ${String(cid)} (${
+          parseError instanceof Error ? parseError.message : String(parseError)
+        })`,
+      );
+    }
+
+    // 4. 获取文件流
+    const fs = unixfs(this.dcNodeClient);
+    let stream: any;
+    const controller = new AbortController();
+    let timeoutId: any;
+    // 空闲超时和外部取消都会 abort 同一个 controller，底层只会抛出语义模糊的
+    // AbortError；这里记录触发原因，才能把「等块超时」和「调用方主动取消」分开报。
+    const idleTimeoutMs = 60000;
+    let idleTimedOut = false;
+    const resetTimeout = () => {
+      if (timeoutId) clearTimeout(timeoutId);
+      timeoutId = setTimeout(() => {
+        idleTimedOut = true;
+        controller.abort();
+        console.warn("getFileFromDcContent: timeout fetching cid", cid);
+      }, idleTimeoutMs);
+    };
+
+    // 外部超时/取消信号联动：外层 abort 时真正中断底层 cat，避免“僵尸拉取”占用连接
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        externalSignal.addEventListener("abort", onExternalAbort, {
+          once: true,
+        });
+      }
+    }
+    const detachExternalAbort = () => {
+      if (externalSignal) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
+    };
+
+    // 把底层异常翻译成上层能直接展示、也能做关键字匹配的错误
+    const describeFailure = (error: unknown): Error => {
+      if (idleTimedOut) {
+        return new FileError(
+          `fetch dc content timeout after ${idleTimeoutMs}ms: ${cidObj.toString()}`,
+        );
+      }
+      if (externalSignal?.aborted) {
+        return new FileError(
+          `fetch dc content aborted: ${cidObj.toString()}`,
+        );
+      }
+      if (error instanceof Error) {
+        return error;
+      }
+      return new FileError(
+        `fetch dc content failed: ${cidObj.toString()} ${String(error)}`,
+      );
+    };
+
+    try {
+      resetTimeout();
+      // 先把整棵 DAG 搬到本地（根块短超时快重试 + 子块有界并发 + 逐块重试），
+      // 之后 fs.cat 读到的全是本地块。
+      await this.prefetchFileDag(
+        cidObj,
+        controller.signal,
+        resetTimeout,
+        providerAddr,
+      );
+    } catch (prefetchError) {
+      clearTimeout(timeoutId);
+      detachExternalAbort();
+      // 这里是在主 try/finally 之前抛出的，收尾要自己做一遍。
+      controller.abort();
+      console.warn(
+        "getFileFromDcContent: prefetch dag failed",
+        "error:",
+        prefetchError,
+        "cid:",
+        cidObj.toString(),
+      );
+      throw describeFailure(prefetchError);
+    }
+
+    try {
+      resetTimeout();
+      // 兼容处理：转换为字符串传入，解决 multiformats/cid 版本不一致导致的 instanceof 检查失败问题
+      // @ts-ignore
+      stream = fs.cat(cidObj.toString(), {
+        signal: controller.signal,
+        // 兜底：万一有块没被预取覆盖（未知 codec 等），也不要退回 exporter
+        // 默认的无限并发。
+        blockReadConcurrency: dagBlockConcurrency,
+      });
+    } catch (catError) {
+      clearTimeout(timeoutId);
+      detachExternalAbort();
+      console.warn(
+        "getFileFromDcContent: fs.cat failed",
+        "error:",
+        catError,
+        "cid:",
+        cidObj.toString(),
+      );
+      throw describeFailure(catError);
+    }
+
+    let waitBuffer = new Uint8Array(0);
+    const fileChunks: Uint8Array[] = [];
+    let headDealed = false;
+
+    const encryptextLen = (3 << 20) + NonceBytes + TagBytes;
+    const headerLen = 32;
+
+    try {
+      for await (const chunk of stream) {
+        resetTimeout();
+        waitBuffer = mergeUInt8Arrays(waitBuffer, chunk) as any;
+
+        // 1. 处理头部 (仅处理一次)
+        if (!headDealed && !folderFlag) {
+          if (waitBuffer.length >= headerLen) {
+            // 检查头部标识 $$dcfile$$
+            const isDcFile = compareByteArrays(
+              waitBuffer.subarray(0, 10),
+              new TextEncoder().encode("$$dcfile$$"),
+            );
+
+            if (isDcFile) {
+              // 是标准头部，移除32字节头部
+              waitBuffer = waitBuffer.subarray(headerLen);
+            }
+            // 标记头部已处理
+            headDealed = true;
+          } else {
+            // 数据不足以判断头部，继续读取下一块
+            continue;
+          }
+        }
+
+        // 2. 处理内容分块解密
+        while (waitBuffer.length >= encryptextLen) {
+          const encryptBuffer = waitBuffer.subarray(0, encryptextLen);
+          waitBuffer = waitBuffer.subarray(encryptextLen);
+
+          if (decryptKey) {
+            const decrypted = await decryptContent(encryptBuffer, decryptKey);
+            fileChunks.push(decrypted);
+          } else {
+            fileChunks.push(encryptBuffer);
+          }
+        }
+      }
+
+      // 3. 处理剩余数据
+      if (waitBuffer.length > 0) {
+        if (decryptKey) {
+          const decrypted = await decryptContent(waitBuffer, decryptKey);
+          fileChunks.push(decrypted);
+        } else {
+          fileChunks.push(waitBuffer);
+        }
+      }
+
+      return concatenateUint8Arrays(...fileChunks);
+    } catch (error) {
+      throw describeFailure(error);
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+      detachExternalAbort();
+      controller.abort();
+      if (stream && typeof stream.return === "function") {
+        try {
+          await stream.return();
+        } catch (closeError) {
+          console.warn("getFileFromDcContent: stream close failed", closeError);
+        }
+      }
     }
   };
   /**
@@ -1528,6 +1978,7 @@ export class FileManager {
     cid: string,
     decryptKey: string,
     flag?: number,
+    folderFile: boolean = false,
   ): Promise<SeekableFileStream | null> {
     // 连接到节点
     if (flag !== cidNeedConnect.NOT_NEED) {
@@ -1555,18 +2006,40 @@ export class FileManager {
           signal: controller.signal,
         }),
       );
-      clearTimeout(timeoutId);
-
       // 检查是否有DC文件头
-      const hasHeader = compareByteArrays(
-        headerData.subarray(0, 10),
-        new TextEncoder().encode(dcFileHead),
-      );
+      const hasHeader =
+        !folderFile &&
+        headerData.length >= 32 &&
+        compareByteArrays(
+          headerData.subarray(0, 10),
+          new TextEncoder().encode(dcFileHead),
+        );
 
-      // 获取文件大小
-      // const stats = await fs.stat(CID.parse(cid));
-      // const totalSize = Number(stats.fileSize);
-      const fileSize = this.readUint64BE(headerData, 24);
+      let fileSize: number;
+      if (hasHeader) {
+        fileSize = this.readUint64BE(headerData, 24);
+      } else {
+        // 目录上传的文件没有 DC 文件头，必须从 UnixFS 元数据获取存储大小。
+        // 加密目录文件按 3 MiB 分块，每块包含 nonce 和认证标签开销。
+        const stats = await fs.stat(CID.parse(cid), {
+          signal: controller.signal,
+        });
+        const storedSize = Number(stats.size);
+        if (!Number.isSafeInteger(storedSize) || storedSize < 0) {
+          throw new Error(`Invalid UnixFS file size: ${stats.size.toString()}`);
+        }
+
+        if (decryptKey && storedSize > 0) {
+          const encryptChunkSize = (3 << 20) + NonceBytes + TagBytes;
+          const chunkCount = Math.ceil(storedSize / encryptChunkSize);
+          fileSize = storedSize - chunkCount * (NonceBytes + TagBytes);
+          if (fileSize < 0) {
+            throw new Error("Invalid encrypted UnixFS file size");
+          }
+        } else {
+          fileSize = storedSize;
+        }
+      }
 
       const fileInfo = {
         size: fileSize,
@@ -1583,9 +2056,10 @@ export class FileManager {
         encryptChunkSize: (3 << 20) + NonceBytes + TagBytes,
       });
     } catch (err) {
-      clearTimeout(timeoutId);
       console.warn("Failed to create seekable file stream:", err);
       return null;
+    } finally {
+      clearTimeout(timeoutId);
     }
   }
 
@@ -1658,10 +2132,14 @@ export class FileManager {
       fileCid,
       decryptKey,
       cidNeedConnect.NOT_NEED,
+      true,
     );
   }
 
   readUint64BE(buffer: Uint8Array, offset: number): number {
+    if (offset < 0 || offset + 8 > buffer.length) {
+      throw new RangeError("Uint64 数据长度不足");
+    }
     // JavaScript中Number可以安全表示的最大整数是2^53-1
     const high =
       buffer[offset]! * 2 ** 24 +
@@ -1674,7 +2152,11 @@ export class FileManager {
       buffer[offset + 6]! * 2 ** 8 +
       buffer[offset + 7]!;
 
-    return high * 2 ** 32 + low;
+    const value = high * 2 ** 32 + low;
+    if (!Number.isSafeInteger(value)) {
+      throw new RangeError("Uint64 超出 JavaScript 安全整数范围");
+    }
+    return value;
   }
 
   /**

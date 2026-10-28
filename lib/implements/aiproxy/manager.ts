@@ -1,5 +1,7 @@
 import {
   AIProxyConfig,
+  AIProxyCallContext,
+  AIProxyUsageResult,
   AIServiceUsage,
   GetUserAIProxyAuthParams,
   OnStreamResponseType,
@@ -21,6 +23,7 @@ import { AIProxyClient } from "./client";
 import { BrowserLineReader, readLine } from "../../util/BrowserLineReader";
 import { KeyValueClient } from "../keyvalue/client";
 import { Libp2p } from "@libp2p/interface";
+import type { AIProxyConfigReadOptions } from "../../../lib/interfaces/aiproxy-interface";
 
 // 错误定义
 export class AIProxyError extends Error {
@@ -396,6 +399,7 @@ export class AIProxyManager {
     themeAuthor: string,
     configTheme: string,
     vaccount?: string,
+    options?: AIProxyConfigReadOptions,
   ): Promise<
     [
       UserProxyCallConfig[] | null,
@@ -405,6 +409,16 @@ export class AIProxyManager {
       Error | null,
     ]
   > {
+    if (options?.signal?.aborted) {
+      const reason = options.signal.reason;
+      return [
+        null,
+        null,
+        0,
+        null,
+        reason instanceof Error ? reason : new Error("Operation aborted"),
+      ];
+    }
     if (!this.context.publicKey) {
       return [null, null, 0, null, Errors.ErrAccountPublicKeyIsNull];
     }
@@ -417,7 +431,10 @@ export class AIProxyManager {
       //查询他人主题评论
       const authorPublicKey: Ed25519PubKey =
         Ed25519PubKey.edPubkeyFromStr(themeAuthor);
-      client = await this.dc.connectToUserDcPeer(authorPublicKey.raw);
+      client = await this.dc.connectToUserDcPeer(
+        authorPublicKey.raw,
+        options?.signal,
+      );
       if (!client) {
         return [null, null, 0, null, Errors.ErrNoDcPeerConnected];
       }
@@ -434,12 +451,19 @@ export class AIProxyManager {
         this.context.appInfo.appId || "",
         this.context.publicKey.string(),
         this.context.sign,
+        undefined,
+        options?.signal,
       );
     }
     try {
       const aiProxyClient = new AIProxyClient(client, this.context);
       const [configData, userCount, nextSeekKey, error] =
-        await aiProxyClient.GetAIProxyConfig(appId, themeAuthor, configTheme);
+        await aiProxyClient.GetAIProxyConfig(
+          appId,
+          themeAuthor,
+          configTheme,
+          options,
+        );
       if (error) {
         return [null, null, 0, null, error];
       }
@@ -695,7 +719,7 @@ export class AIProxyManager {
     themeAuthor: string,
     configTheme: string,
   ): Promise<
-    [usageServices: Record<string, AIServiceUsage> | null, error: Error | null]
+    [usage: AIProxyUsageResult | null, error: Error | null]
   > {
     if (!this.context.publicKey) {
       return [null, new Error("ErrConnectToAccountPeersFail")];
@@ -756,12 +780,21 @@ export class AIProxyManager {
     try {
       const parsed = JSON.parse(this.extractLikelyJSON(usageInfo));
       if (parsed && typeof parsed === "object" && "usageServices" in parsed) {
-        return [parsed.usageServices ?? {}, null];
+        return [
+          {
+            usageServices: parsed.usageServices ?? {},
+            planUsage: parsed.planUsage ?? {},
+          },
+          null,
+        ];
       }
       if (parsed && typeof parsed === "object") {
-        return [parsed as Record<string, AIServiceUsage>, null];
+        return [
+          { usageServices: parsed as Record<string, AIServiceUsage> },
+          null,
+        ];
       }
-      return [{}, null];
+      return [{ usageServices: {} }, null];
     } catch (err: any) {
       return [null, err];
     }
@@ -769,7 +802,7 @@ export class AIProxyManager {
 
   //AI相关代理的调用,包括代理与AI的通信或者与MCPServer的通信
   async DoAIProxyCall(
-    context: { signal?: AbortSignal },
+    context: AIProxyCallContext,
     appId: string,
     themeAuthor: string,
     configTheme: string,
@@ -811,28 +844,33 @@ export class AIProxyManager {
       ...modelValue,
       ...headersValue,
     ]);
-    if (!this.context.AccountBackupDc.client) {
-      throw new Error("ErrConnectToAccountPeersFail");
-    }
-    if (!this.context.publicKey) {
-      throw new Error("ErrConnectToAccountPeersFail");
-    }
-
-    if (this.context.AccountBackupDc.client.token == "") {
-      await this.context.AccountBackupDc.client.GetToken(
-        this.context.appInfo.appId || "",
-        this.context.publicKey.string(),
-        this.context.sign,
-      );
-    }
-    const signature = await this.context.sign(preSign);
-    const proxyClient = new AIProxyClient(
-      this.context.AccountBackupDc.client,
-      this.context,
-    );
+    // AI/蓝图是前台长连接。让它先于登录后的 ThreadDB 回推、文件上报
+    // 获取传输闸门，覆盖令牌获取、签名和代理调用，避免首次请求的
+    // GetToken 仍在后台回推期间抢占同一条 muxer 连接。
+    const releaseForegroundTransport =
+      await this.dc.acquireForegroundTransport();
     let res: number;
     let callError: unknown;
     try {
+      if (!this.context.AccountBackupDc.client) {
+        throw new Error("ErrConnectToAccountPeersFail");
+      }
+      if (!this.context.publicKey) {
+        throw new Error("ErrConnectToAccountPeersFail");
+      }
+
+      if (this.context.AccountBackupDc.client.token == "") {
+        await this.context.AccountBackupDc.client.GetToken(
+          this.context.appInfo.appId || "",
+          this.context.publicKey.string(),
+          this.context.sign,
+        );
+      }
+      const signature = await this.context.sign(preSign);
+      const proxyClient = new AIProxyClient(
+        this.context.AccountBackupDc.client,
+        this.context,
+      );
       res = await proxyClient.DoAIProxyCall(
         context,
         appId,
@@ -852,6 +890,8 @@ export class AIProxyManager {
     } catch (e) {
       callError = e;
       res = -1;
+    } finally {
+      releaseForegroundTransport();
     }
     if (callError !== undefined) throw callError;
     return res;

@@ -1,6 +1,12 @@
 // index.ts
 // 导出主要类和功能
 // 在您库的入口文件开头添加
+import {
+  createAbortController,
+  createAbortError,
+  ensureAbortController,
+  getRuntimeGlobal,
+} from "./common/abort";
 
 declare global {
   interface PromiseConstructor {
@@ -54,12 +60,15 @@ declare global {
   }
 
   var AggregateError: {
-    new (errors: any[], message?: string): AggregateError;
-    prototype: AggregateError;
+    new (errors: Iterable<any>, message?: string): AggregateError;
+    (errors: Iterable<any>, message?: string): AggregateError;
+    readonly prototype: AggregateError;
   };
 
   function queueMicrotask(callback: () => void): void;
 }
+
+ensureAbortController();
 
 if (typeof Promise !== "undefined" && !Promise.withResolvers) {
   Promise.withResolvers = function <T = any>() {
@@ -84,9 +93,8 @@ if (typeof AggregateError === "undefined") {
     }
   }
 
-  (
-    globalThis as unknown as { AggregateError: typeof AggregateErrorPolyfill }
-  ).AggregateError = AggregateErrorPolyfill;
+  getRuntimeGlobal().AggregateError =
+    AggregateErrorPolyfill as unknown as typeof AggregateError;
 }
 
 if (typeof Promise !== "undefined" && !Promise.allSettled) {
@@ -157,7 +165,7 @@ if (
     }
 
     if (typeof DOMException !== "undefined") {
-      throw new DOMException("Aborted", "AbortError");
+      throw createAbortError("Aborted", "AbortError");
     }
 
     throw new Error("Aborted");
@@ -170,10 +178,10 @@ if (
   !AbortSignal.timeout
 ) {
   AbortSignal.timeout = function (milliseconds: number): AbortSignal {
-    const controller = new AbortController();
+    const controller = createAbortController();
     const timerId = setTimeout(() => {
       try {
-        controller.abort(new DOMException("Aborted", "AbortError"));
+        controller.abort(createAbortError("Aborted", "AbortError"));
       } catch {
         controller.abort();
       }
@@ -402,9 +410,7 @@ if (!Object.hasOwn) {
 }
 
 if (typeof queueMicrotask !== "function") {
-  (
-    globalThis as unknown as { queueMicrotask: (callback: () => void) => void }
-  ).queueMicrotask = (callback) => {
+  getRuntimeGlobal().queueMicrotask = (callback) => {
     Promise.resolve()
       .then(callback)
       .catch((error) => {
@@ -415,6 +421,10 @@ if (typeof queueMicrotask !== "function") {
   };
 }
 export { DC } from "./dc";
+export {
+  VirtualAccountInitializationError,
+  type VirtualAccountInitializationStage,
+} from "./common/virtual-account";
 export { pb } from "./proto/pay_server_proto";
 export { BaseEntity } from "./serverless/base_entity";
 export {
@@ -433,8 +443,13 @@ export {
 export * from "./common/types/types";
 export * from "./interfaces";
 export * from "./common/define";
-export { ThemePermission, QWEN_VOICE_OPTIONS } from "./common/constants";
-export { KeyValueDB } from "./implements/keyvalue/manager";
+export {
+  ThemePermission,
+  OpenFlag,
+  cidNeedConnect,
+  QWEN_VOICE_OPTIONS,
+} from "./common/constants";
+export { KeyValueDB, KeyValueStoreType } from "./implements/keyvalue/manager";
 export { SHARED_THEME_PREFIX, isSharedTheme, toSharedTheme } from "./implements/keyvalue/manager";
 
 // 导出模块系统
@@ -465,6 +480,15 @@ export { exposeDC, wrapWorker } from "./worker";
 
 // 导出私钥
 export { Ed25519PrivKey, Ed25519PubKey } from "./common/dc-key/ed25519";
+export {
+  ALL_THEME_AUTH_USERS,
+  InvalidThemeAuthPubkeyError,
+  InvalidThemeAuthorizationInfoError,
+  InvalidThemeAuthorizationRecordsError,
+  normalizeThemeAuthPubkey,
+  parseThemeAuthorizationComments,
+  parseThemeAuthorizationInfo,
+} from "./common/theme-auth-pubkey";
 
 // 导出错误类型
 export { Errors } from "./common/error";

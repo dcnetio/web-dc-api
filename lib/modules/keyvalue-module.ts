@@ -84,6 +84,45 @@ export class KeyValueModule implements DCModule, IKeyValueOperations {
     }
   }
 
+  async createStoreForVAccount(
+    appId: string,
+    themeAuthor: string,
+    theme: string,
+    space: number,
+    type: KeyValueStoreType,
+    vaccount: string,
+  ): Promise<[KeyValueDB | null, Error | null]> {
+    const err = this.assertInitialized();
+    if (err) {
+      return [null, err];
+    }
+    if (!themeAuthor || themeAuthor !== vaccount) {
+      return [null, new Error("虚拟账号主题作者必须与操作虚拟账号一致")];
+    }
+    if (!theme.startsWith("keyvalue_") && !theme.startsWith("auth_")) {
+      return [null, new Error("虚拟账号主题必须以 'keyvalue_' 或 'auth_' 开头")];
+    }
+    if (type !== KeyValueStoreType.Auth && type !== KeyValueStoreType.Public) {
+      type = KeyValueStoreType.Public;
+    }
+    if (type === KeyValueStoreType.Public && !theme.endsWith("_pub")) {
+      return [null, new Error("公共虚拟账号主题必须以 '_pub' 结尾")];
+    }
+    try {
+      return await this.keyValueManager.createStore(
+        appId,
+        theme,
+        Math.max(space, 1 << 30),
+        type,
+        themeAuthor,
+        vaccount,
+        true,
+      );
+    } catch (error) {
+      return [null, error instanceof Error ? error : new Error(String(error))];
+    }
+  }
+
   /**
    * 创建共享型存储主题(同一个 key 全局只保留唯一最新值)
    * 内部自动把主题名规范化为 keyvalue_shared_ 前缀，其余行为与 createStore 一致
@@ -119,7 +158,8 @@ export class KeyValueModule implements DCModule, IKeyValueOperations {
   async getStore(
     appId: string,
     theme: string,
-    themeAuthor: string
+    themeAuthor: string,
+    options?: { signal?: AbortSignal },
   ): Promise<[KeyValueDB|null, Error | null]> {
     const err = this.assertInitialized();
     if (err) {
@@ -129,7 +169,8 @@ export class KeyValueModule implements DCModule, IKeyValueOperations {
       return await this.keyValueManager.getKeyValueDB(
         appId,
         theme,
-        themeAuthor
+        themeAuthor,
+        options?.signal,
       );
     } catch (error) {
       return [null, error instanceof Error ? error : new Error(String(error))];
@@ -422,7 +463,13 @@ export class KeyValueModule implements DCModule, IKeyValueOperations {
   async getValues(
     kvdb: KeyValueDB,
     key: string,
-    options: { limit?: number; seekKey?: string; direction?: Direction; offset?: number } ,
+    options: {
+      limit?: number;
+      seekKey?: string;
+      direction?: Direction;
+      offset?: number;
+      signal?: AbortSignal;
+    } ,
     vaccount?: string
   ): Promise<[string | null, Error | null]> {
      const err = this.assertInitialized();
@@ -434,7 +481,16 @@ export class KeyValueModule implements DCModule, IKeyValueOperations {
     const direction = options.direction || Direction.Forward;
     const offset = options.offset || 0;
     try {
-      return await kvdb.getWithIndex(indexkey_dckv, key, limit, seekKey, direction, offset, vaccount);
+      return await kvdb.getWithIndex(
+        indexkey_dckv,
+        key,
+        limit,
+        seekKey,
+        direction,
+        offset,
+        vaccount,
+        options.signal,
+      );
   
     } catch (error) {
       return [null, error instanceof Error ? error : new Error(String(error))];

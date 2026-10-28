@@ -11,14 +11,25 @@ import {
   PaymentGatewayScene,
   IPendingGatewayPayment,
   IPaymentOrderRecord,
+  IPaymentLedgerWriterConfig,
   IPackageApplyRequest,
   IPackageConfigFilter,
   IPackageConfigListResult,
+  IRecommenderAppManager,
+  IRecommenderAppManagerInput,
+  IRecommenderAppPolicy,
+  IRecommenderAppPolicyAccess,
+  IRecommenderAppPolicyInput,
+  IRecommenderLevelDefinition,
 } from "../interfaces/pay-interface";
 import { payProtocol } from "@/common/define";
 
 const logger = createLogger("PayModule");
 const packageMutationTokenPrefix = "pkgsig.";
+
+// 订单查询签名 op 名称，必须与网关 services/wxsvr/payments/order_query_auth.go 保持一致。
+const ORDER_QUERY_OP_BY_ACCOUNT = "list_orders_by_account";
+const ORDER_QUERY_OP_BY_DAPPID = "list_orders_by_dappid";
 
 export class PayModule implements DCModule, IPayOperations {
   readonly moduleName = CoreModuleName.PAY;
@@ -27,11 +38,85 @@ export class PayModule implements DCModule, IPayOperations {
 
   private payPeerUrl: string = "";
   private hostedPayBaseUrl: string = "";
-  private payApiBaseUrl: string = "";
 
   private readonly pendingPaymentKey = "dcapi_pending_gateway_payment";
   private readonly returnFlagKey = "pay_return";
   private readonly returnSceneKey = "pay_scene";
+  private readonly returnOrderKey = "pay_out_trade_no";
+  private readonly returnOriginOrderKey = "pay_origin_out_trade_no";
+  private readonly recommenderStorageKey = "dcapi_payment_recommender";
+  private activeRecommenders = new Map<string, string>();
+
+  private getCurrentAccount(): string {
+    return String(
+      this.dcContext?.accountInfo?.nftAccount ||
+        this.dcContext?.publicKey?.string?.() ||
+        this.dcContext?.getPublicKey?.()?.string?.() ||
+        "",
+    ).trim();
+  }
+
+  private getCurrentPubkey(): string {
+    return String(
+      this.dcContext?.publicKey?.string?.() ||
+        this.dcContext?.getPublicKey?.()?.string?.() ||
+        "",
+    ).trim();
+  }
+
+  private resolveRecommender(explicit?: string, serviceAppid?: string): string {
+    let recommender = String(explicit || "").trim();
+    if (typeof window !== "undefined") {
+      try {
+        const scope = String(
+          serviceAppid || this.dcContext?.appInfo?.appId || "",
+        ).trim();
+        const scopes = scope ? [scope] : [];
+        const storageKeys = scopes.map(
+          (scope) => `${this.recommenderStorageKey}:${scope}`,
+        );
+        const params = new URLSearchParams(window.location.search || "");
+        const fromUrl = String(
+          params.get("ref") ||
+            params.get("recommender") ||
+            params.get("referrer") ||
+            "",
+        ).trim();
+        if (!recommender && fromUrl) {
+          recommender = fromUrl;
+        }
+        if (fromUrl && fromUrl.length <= 256) {
+          storageKeys.forEach((key) => window.localStorage.setItem(key, fromUrl));
+        }
+        if (!recommender) {
+          for (const scope of scopes) {
+            recommender = String(this.activeRecommenders.get(scope) || "").trim();
+            if (recommender) break;
+          }
+        }
+        if (!recommender) {
+          for (const key of storageKeys) {
+            recommender = String(window.localStorage.getItem(key) || "").trim();
+            if (recommender) break;
+          }
+        }
+      } catch {
+        // Browsers may disable storage; the explicit or URL value still works.
+      }
+    }
+    if (!recommender || recommender.length > 256) {
+      return "";
+    }
+    if (recommender === this.getCurrentAccount()) {
+      return "";
+    }
+    const activeScope = String(
+      serviceAppid || this.dcContext?.appInfo?.appId || "",
+    ).trim();
+    const activeScopes = activeScope ? [activeScope] : [];
+    activeScopes.forEach((scope) => this.activeRecommenders.set(scope, recommender));
+    return recommender;
+  }
 
   private getPackageMutationSignerPubkey(): string {
     const signer = String(
@@ -78,6 +163,10 @@ export class PayModule implements DCModule, IPayOperations {
     );
   }
 
+  private writeBoolField(buffer: number[], value: boolean): void {
+    buffer.push(value ? 1 : 0);
+  }
+
   private writeInt64Field(buffer: number[], value: number): void {
     const safeValue = Math.trunc(Number(value || 0));
     const low = safeValue >>> 0;
@@ -94,6 +183,133 @@ export class PayModule implements DCModule, IPayOperations {
       (high >>> 16) & 0xff,
       (high >>> 24) & 0xff,
     );
+  }
+
+  private writeFloat64Field(buffer: number[], value: number): void {
+    const bytes = new Uint8Array(8);
+    new DataView(bytes.buffer).setFloat64(0, Number(value || 0), true);
+    buffer.push(...bytes);
+  }
+
+  private buildRecommenderAppPolicyAccessPayload(
+    serviceAppid: string,
+    timestampSec: number,
+  ): Uint8Array {
+    const buffer: number[] = [];
+    this.writeStringField(buffer, "get_recommender_app_policy_access");
+    this.writeStringField(buffer, serviceAppid);
+    this.writeInt64Field(buffer, timestampSec);
+    return new Uint8Array(buffer);
+  }
+
+  private buildRecommenderAppPolicyUpsertPayload(
+    input: IRecommenderAppPolicyInput,
+    timestampSec: number,
+  ): Uint8Array {
+    const buffer: number[] = [];
+    this.writeStringField(buffer, "upsert_recommender_app_policy");
+    this.writeStringField(buffer, input.serviceAppid);
+    this.writeStringField(buffer, input.recommenderPubkey || "");
+    this.writeInt32Field(buffer, Number(input.recommenderLevel || 0));
+    this.writeBoolField(buffer, input.hasFirstPayRatio);
+    this.writeFloat64Field(buffer, Number(input.firstPayRatio || 0));
+    this.writeBoolField(buffer, input.hasSubsequentPayRatio);
+    this.writeFloat64Field(buffer, Number(input.subsequentPayRatio || 0));
+    this.writeStringField(buffer, input.remark || "");
+    this.writeInt64Field(buffer, timestampSec);
+    return new Uint8Array(buffer);
+  }
+
+  private buildRecommenderAppPolicyListPayload(
+    serviceAppid: string,
+    recommenderPubkey: string,
+    recommenderLevel: number,
+    pageNum: number,
+    pageSize: number,
+    timestampSec: number,
+  ): Uint8Array {
+    const buffer: number[] = [];
+    this.writeStringField(buffer, "list_recommender_app_policies");
+    this.writeStringField(buffer, serviceAppid);
+    this.writeStringField(buffer, recommenderPubkey);
+    this.writeInt32Field(buffer, recommenderLevel);
+    this.writeInt32Field(buffer, pageNum);
+    this.writeInt32Field(buffer, pageSize);
+    this.writeInt64Field(buffer, timestampSec);
+    return new Uint8Array(buffer);
+  }
+
+  private buildRecommenderAppPolicyDeletePayload(
+    serviceAppid: string,
+    recommenderPubkey: string,
+    recommenderLevel: number,
+    timestampSec: number,
+  ): Uint8Array {
+    const buffer: number[] = [];
+    this.writeStringField(buffer, "delete_recommender_app_policy");
+    this.writeStringField(buffer, serviceAppid);
+    this.writeStringField(buffer, recommenderPubkey);
+    this.writeInt32Field(buffer, recommenderLevel);
+    this.writeInt64Field(buffer, timestampSec);
+    return new Uint8Array(buffer);
+  }
+
+  private buildRecommenderLevelDefinitionListPayload(
+    serviceAppid: string,
+    pageNum: number,
+    pageSize: number,
+    timestampSec: number,
+  ): Uint8Array {
+    const buffer: number[] = [];
+    this.writeStringField(buffer, "list_recommender_level_definitions");
+    this.writeStringField(buffer, serviceAppid);
+    this.writeInt32Field(buffer, pageNum);
+    this.writeInt32Field(buffer, pageSize);
+    this.writeInt64Field(buffer, timestampSec);
+    return new Uint8Array(buffer);
+  }
+
+  private buildRecommenderAppManagerUpsertPayload(
+    input: IRecommenderAppManagerInput,
+    timestampSec: number,
+  ): Uint8Array {
+    const buffer: number[] = [];
+    this.writeStringField(buffer, "upsert_recommender_app_manager");
+    this.writeStringField(buffer, input.serviceAppid);
+    this.writeStringField(buffer, input.managerPubkey);
+    this.writeStringField(buffer, input.remark || "");
+    this.writeInt64Field(buffer, timestampSec);
+    return new Uint8Array(buffer);
+  }
+
+  private buildRecommenderAppManagerListPayload(
+    serviceAppid: string,
+    managerPubkey: string,
+    pageNum: number,
+    pageSize: number,
+    timestampSec: number,
+  ): Uint8Array {
+    const buffer: number[] = [];
+    this.writeStringField(buffer, "list_recommender_app_managers");
+    this.writeStringField(buffer, serviceAppid);
+    this.writeStringField(buffer, managerPubkey);
+    this.writeInt32Field(buffer, pageNum);
+    this.writeInt32Field(buffer, pageSize);
+    this.writeInt64Field(buffer, timestampSec);
+    return new Uint8Array(buffer);
+  }
+
+  private buildRecommenderAppManagerDeletePayload(
+    serviceAppid: string,
+    managerPubkey: string,
+    timestampSec: number,
+  ): Uint8Array {
+    const buffer: number[] = [];
+    this.writeStringField(buffer, "delete_recommender_app_manager");
+    this.writeStringField(buffer, serviceAppid);
+    this.writeStringField(buffer, managerPubkey);
+    this.writeInt64Field(buffer, timestampSec);
+    return new Uint8Array(buffer);
   }
 
   private buildApplyPackageSignPayload(
@@ -129,6 +345,20 @@ export class PayModule implements DCModule, IPayOperations {
     this.writeInt32Field(buffer, Number(request.chainPkgId || 0));
     this.writeInt32Field(buffer, Number(request.spaceSize || 0));
     this.writeStringField(buffer, String(request.remark || ""));
+    const recommenderLevel = Math.max(
+      0,
+      Math.trunc(Number(request.requireRecommenderLevel || 0)),
+    );
+    const referralPackage =
+      request.requireRecommender === true || recommenderLevel > 0;
+    if (request.firstPayOnly === true || referralPackage) {
+      this.writeBoolField(
+        buffer,
+        request.firstPayOnly === true || referralPackage,
+      );
+      this.writeBoolField(buffer, referralPackage);
+      this.writeInt32Field(buffer, recommenderLevel);
+    }
     this.writeInt64Field(buffer, timestampSec);
     return new Uint8Array(buffer);
   }
@@ -142,6 +372,43 @@ export class PayModule implements DCModule, IPayOperations {
     this.writeInt32Field(buffer, pkgId);
     this.writeInt64Field(buffer, timestampSec);
     return new Uint8Array(buffer);
+  }
+
+  /**
+   * 构造订单查询签名载荷，与网关 BuildOrderQueryPayload 保持一致。
+   * 签名内容: op_name | account | dappid | timestamp（分页参数不参与签名）
+   */
+  private buildOrderQuerySignPayload(
+    op: string,
+    account: string,
+    dappid: string,
+    timestampSec: number,
+  ): Uint8Array {
+    const buffer: number[] = [];
+    this.writeStringField(buffer, op);
+    this.writeStringField(buffer, String(account || ""));
+    this.writeStringField(buffer, String(dappid || ""));
+    this.writeInt64Field(buffer, timestampSec);
+    return new Uint8Array(buffer);
+  }
+
+  /**
+   * 生成订单查询的 Authorization 头。订单由支付网关写入，用户无写权限，
+   * 此签名仅用于证明"读"的身份：查自己的订单，或作为应用 owner 查本应用订单。
+   */
+  private async buildOrderQueryAuthToken(
+    op: string,
+    account: string,
+    dappid: string,
+  ): Promise<string> {
+    const timestampSec = Math.floor(Date.now() / 1000);
+    const payload = this.buildOrderQuerySignPayload(
+      op,
+      account,
+      dappid,
+      timestampSec,
+    );
+    return this.buildPackageMutationAuthToken(payload, timestampSec);
   }
 
   private async buildPackageMutationAuthToken(
@@ -177,12 +444,12 @@ export class PayModule implements DCModule, IPayOperations {
   config(options: {
     payPeerUrl?: string;
     hostedPayBaseUrl?: string;
+    /** 兼容保留：订单查询已迁移到 gRPC，该地址不再使用。 */
     payApiBaseUrl?: string;
   }): void {
     if (options.payPeerUrl) this.payPeerUrl = options.payPeerUrl;
     if (options.hostedPayBaseUrl)
       this.hostedPayBaseUrl = options.hostedPayBaseUrl;
-    if (options.payApiBaseUrl) this.payApiBaseUrl = options.payApiBaseUrl;
   }
 
   private assertInitialized(): void {
@@ -191,46 +458,8 @@ export class PayModule implements DCModule, IPayOperations {
     }
   }
 
-  private getPayApiBaseUrl(): string {
-    if (this.payApiBaseUrl) {
-      return this.payApiBaseUrl.replace(/\/+$/, "");
-    }
-    try {
-      const hosted = new URL(
-        this.hostedPayBaseUrl || "https://bnpay.baybird.cn/pay",
-      );
-      return `${hosted.origin}/api/v2/payments`;
-    } catch {
-      return "/api/v2/payments";
-    }
-  }
-
-  private async requestPayApi(path: string): Promise<any> {
-    const targetUrl = `${this.getPayApiBaseUrl()}${path.startsWith("/") ? "" : "/"}${path}`;
-    const response = await fetch(targetUrl, {
-      method: "GET",
-      credentials: "omit",
-      signal: AbortSignal.timeout(15000),
-    });
-
-    const text = await response.text();
-    let payload: any = null;
-    try {
-      payload = text ? JSON.parse(text) : null;
-    } catch {
-      payload = null;
-    }
-
-    if (!response.ok) {
-      throw new Error(
-        payload?.msg ||
-          payload?.error ||
-          `支付网关请求失败(${response.status})`,
-      );
-    }
-
-    return payload;
-  }
+  // 订单查询已全部迁移到支付网关的 libp2p gRPC 通道（getPayGrpcClient），
+  // 不再有 HTTP fetch 调用；hostedPayBaseUrl 仍用于 hosted 支付跳转。
 
   private buildOrderExpireTime(minutes = 10): string {
     const expiresAt = new Date(Date.now() + minutes * 60 * 1000);
@@ -310,58 +539,116 @@ export class PayModule implements DCModule, IPayOperations {
     const pageNum = Math.max(1, Number(options.pageNum || 1));
     const pageSize = Math.max(1, Math.min(100, Number(options.pageSize || 20)));
 
-    const params = new URLSearchParams();
-    params.set("account", account);
-    params.set("dappid", dappid);
-    params.set("page_num", String(pageNum));
-    params.set("page_size", String(pageSize));
-
-    const orderPayload = await this.requestPayApi(
-      `/order/list?${params.toString()}`,
+    // 订单查询走支付网关的 libp2p gRPC 通道，不再依赖 HTTP（浏览器直连时
+    // 网关的 CORS 白名单覆盖不到任意前端源）。鉴权与 HTTP /order/list 同口径：
+    // account 维度签名，可带应用过滤条件。
+    const authToken = await this.buildOrderQueryAuthToken(
+      ORDER_QUERY_OP_BY_ACCOUNT,
+      account,
+      dappid,
     );
-    if (Number(orderPayload?.code || 0) !== 0) {
-      throw new Error(orderPayload?.msg || "订单列表查询失败");
+    const grpcClient = await this.getPayGrpcClient(authToken);
+    const pbReq = pb.GetPayOrdersByAccountRequest.create({
+      account,
+      dappid,
+      pageNum,
+      pageSize,
+    });
+    const requestBytes = pb.GetPayOrdersByAccountRequest.encode(pbReq).finish();
+    const responseBytes = await grpcClient.unaryCall(
+      "/pb.PayService/GetPayOrdersByAccount",
+      requestBytes,
+      30000,
+    );
+    const listResp = pb.ListPayOrdersResponse.decode(responseBytes);
+    if (Number(listResp?.code || 0) !== 0) {
+      throw new Error(listResp?.msg || "订单列表查询失败");
     }
 
-    const orderList = Array.isArray(orderPayload?.data?.list)
-      ? orderPayload.data.list
-      : [];
+    const orderList = Array.isArray(listResp?.data) ? listResp.data : [];
 
     const billMap = new Map<string, any>();
-    if (!options.skipBillCheck) {
+    if (!options.skipBillCheck && orderList.length > 0) {
+      // 账单只跟账户绑定、不跟应用绑定，按 account+dappid="" 单独签名；
+      // 网关按订单归属账户校验，凭订单号枚举他人账单会被拒绝。
+      const billToken = await this.buildOrderQueryAuthToken(
+        ORDER_QUERY_OP_BY_ACCOUNT,
+        account,
+        "",
+      );
+      const billClient = await this.getPayGrpcClient(billToken);
       const billList = await Promise.all(
         orderList.map(async (order: any) => {
-          const outTradeNo = String(order?.out_trade_no || "").trim();
+          const outTradeNo = String(
+            this.pickRecordField(order, "outTradeNo", "out_trade_no") || "",
+          ).trim();
           if (!outTradeNo) {
             return null;
           }
           try {
-            const billPayload = await this.requestPayApi(
-              `/pbill/getbytradeno?out_trade_no=${encodeURIComponent(outTradeNo)}`,
+            const billReq = pb.GetPayBillByTradeNoRequest.create({
+              outTradeNo,
+            });
+            const billBytes = pb.GetPayBillByTradeNoRequest.encode(
+              billReq,
+            ).finish();
+            const billRespBytes = await billClient.unaryCall(
+              "/pb.PayService/GetPayBillByTradeNo",
+              billBytes,
+              30000,
             );
-            if (Number(billPayload?.code || 0) !== 0) {
+            const billResp = pb.GetPayBillResponse.decode(billRespBytes);
+            if (Number(billResp?.code || 0) !== 0) {
               return null;
             }
-            return billPayload?.data || null;
+            return billResp?.data || null;
           } catch {
             return null;
           }
         }),
       );
       billList.forEach((bill: any) => {
-        const outTradeNo = String(bill?.out_trade_no || "").trim();
+        const outTradeNo = String(
+          this.pickRecordField(bill, "outTradeNo", "out_trade_no") || "",
+        ).trim();
         if (outTradeNo) {
           billMap.set(outTradeNo, bill);
         }
       });
     }
 
+    return this.normalizeOrderRecords(orderList, billMap);
+  }
+
+  /**
+   * 兼容读取网关字段：gRPC 通道返回 camelCase（PayOrderInfo/PayBillInfo），
+   * 历史 HTTP 通道返回 snake_case，两条路径共用同一份归一化。
+   */
+  private pickRecordField(
+    row: any,
+    camelKey: string,
+    snakeKey: string,
+  ): string {
+    if (!row) return "";
+    const value = row[camelKey] ?? row[snakeKey];
+    return value === undefined || value === null ? "" : String(value);
+  }
+
+  /** 将网关返回的原始订单行归一化为 IPaymentOrderRecord。 */
+  private normalizeOrderRecords(
+    orderList: any[],
+    billMap: Map<string, any>,
+  ): IPaymentOrderRecord[] {
     const normalizedRecords: Array<IPaymentOrderRecord | null> = orderList.map(
       (order: any) => {
-        const outTradeNo = String(order?.out_trade_no || "").trim();
+        const outTradeNo = String(
+          this.pickRecordField(order, "outTradeNo", "out_trade_no") || "",
+        ).trim();
         if (!outTradeNo) return null;
 
-        const reqTextRaw = String(order?.req_text || "").trim();
+        const reqTextRaw = String(
+          this.pickRecordField(order, "reqText", "req_text") || "",
+        ).trim();
         let reqText: any = {};
         if (reqTextRaw) {
           try {
@@ -372,35 +659,54 @@ export class PayModule implements DCModule, IPayOperations {
         }
 
         const bill = billMap.get(outTradeNo) || {};
-        const payStatus = Number(order?.pay_status || 0);
-        const tradeState = String(bill?.trade_state || "")
+        const payStatus = Number(
+          this.pickRecordField(order, "payStatus", "pay_status") || 0,
+        );
+        const tradeState = String(
+          this.pickRecordField(bill, "tradeState", "trade_state") || "",
+        )
           .trim()
           .toUpperCase();
         const attach = String(reqText?.attach || "").trim();
+        const pkgId = this.pickRecordField(order, "pkgId", "pkg_id");
 
         return {
           outTradeNo,
-          account: String(order?.account || ""),
-          dappid: String(order?.dappid || ""),
-          packageId: String(order?.pkg_id || ""),
+          account: String(
+            this.pickRecordField(order, "account", "account") || "",
+          ),
+          dappid: String(
+            this.pickRecordField(order, "dappid", "dappid") || "",
+          ),
+          packageId: pkgId,
           packageName: String(
-            reqText?.description || `套餐#${String(order?.pkg_id || "-")}`,
+            reqText?.description || `套餐#${pkgId || "-"}`,
           ),
           packageCode: attach.split(":")[1]
             ? String(attach.split(":")[1]).trim()
-            : String(order?.pkg_id || ""),
-          amountCents: Number(order?.total || 0),
+            : pkgId,
+          amountCents: Number(
+            this.pickRecordField(order, "total", "total") || 0,
+          ),
           priceKey: String(reqText?.price_key || "").trim() || undefined,
           payStatus,
           payStatusText: this.mapPayStatusText(payStatus),
           tradeState,
           tradeStateText: this.mapTradeStateText(tradeState, payStatus),
-          tradeType: String(bill?.trade_type || "")
+          tradeType: String(
+            this.pickRecordField(bill, "tradeType", "trade_type") || "",
+          )
             .trim()
             .toUpperCase(),
-          transactionId: String(bill?.transaction_id || "").trim(),
-          successTime: String(bill?.success_time || "").trim(),
-          createdAt: String(order?.create_time || "").trim(),
+          transactionId: String(
+            this.pickRecordField(bill, "transactionId", "transaction_id") || "",
+          ).trim(),
+          successTime: String(
+            this.pickRecordField(bill, "successTime", "success_time") || "",
+          ).trim(),
+          createdAt: String(
+            this.pickRecordField(order, "createTime", "create_time") || "",
+          ).trim(),
           scene: this.parseSceneFromAttach(attach),
         } as IPaymentOrderRecord;
       },
@@ -409,6 +715,212 @@ export class PayModule implements DCModule, IPayOperations {
     return normalizedRecords.filter(
       (item): item is IPaymentOrderRecord => item !== null,
     );
+  }
+
+  /**
+   * 应用维度订单查询条件（商品管理 / 统计分析用），映射为 gRPC 的
+   * PayOrderDappidFilter。与网关过滤口径、账本索引维度对齐：
+   * 店铺(dappid) / 商品(price_key、pkg_id) / 状态(pay_status) / 时间(毫秒时间戳，左闭右开)。
+   * 时间为毫秒单位，与账本索引里的 created_at 口径一致。
+   */
+  private buildDappidOrderFilter(options: {
+    dappid?: string;
+    priceKey?: string;
+    pkgId?: number;
+    payStatus?: number;
+    startTime?: number;
+    endTime?: number;
+  }): pb.IPayOrderDappidFilter | null {
+    const dappid = String(
+      options.dappid || this.dcContext.appInfo.appId || "",
+    ).trim();
+    if (!dappid) {
+      return null;
+    }
+    const filter: pb.IPayOrderDappidFilter = {};
+    const priceKey = String(options.priceKey || "").trim();
+    if (priceKey) {
+      filter.priceKey = priceKey;
+    }
+    const pkgId = Number(options.pkgId || 0);
+    if (Number.isInteger(pkgId) && pkgId > 0) {
+      filter.pkgId = pkgId;
+    }
+    const payStatus = Number(options.payStatus || 0);
+    if (Number.isInteger(payStatus) && payStatus >= 1) {
+      filter.payStatus = payStatus;
+    }
+    const startTime = Math.trunc(Number(options.startTime || 0));
+    if (Number.isFinite(startTime) && startTime > 0) {
+      filter.startTime = startTime;
+    }
+    const endTime = Math.trunc(Number(options.endTime || 0));
+    if (Number.isFinite(endTime) && endTime > 0) {
+      filter.endTime = endTime;
+    }
+    return filter;
+  }
+
+  /**
+   * 按应用维度查询订单（商品管理 / 统计分析用）。
+   * 返回该应用下所有买家的订单，因此网关要求调用者是应用 owner
+   * 或配置在 OrderStatsAdminPubkeys 中的统计管理员。
+   * 订单由支付网关写入，此接口只读，不存在用户篡改订单的路径。
+   */
+  async listOrdersByDappid(options: {
+    dappid?: string;
+    pageNum?: number;
+    pageSize?: number;
+    priceKey?: string;
+    pkgId?: number;
+    payStatus?: number;
+    startTime?: number;
+    endTime?: number;
+  }): Promise<IPaymentOrderRecord[]> {
+    const result = await this.fetchOrdersByDappid(options);
+    return result ? result.list : [];
+  }
+
+  /**
+   * 按应用维度分页查询订单，返回总数供分页 UI 使用。
+   * 过滤条件与 listOrdersByDappid 一致。
+   */
+  async listOrdersByDappidPage(options: {
+    dappid?: string;
+    pageNum?: number;
+    pageSize?: number;
+    priceKey?: string;
+    pkgId?: number;
+    payStatus?: number;
+    startTime?: number;
+    endTime?: number;
+  }): Promise<{
+    list: IPaymentOrderRecord[];
+    total: number;
+    pageNum: number;
+    pageSize: number;
+  }> {
+    return (
+      (await this.fetchOrdersByDappid(options)) || {
+        list: [],
+        total: 0,
+        pageNum: Math.max(1, Number(options.pageNum || 1)),
+        pageSize: Math.max(1, Math.min(100, Number(options.pageSize || 20))),
+      }
+    );
+  }
+
+  private async fetchOrdersByDappid(options: {
+    dappid?: string;
+    pageNum?: number;
+    pageSize?: number;
+    priceKey?: string;
+    pkgId?: number;
+    payStatus?: number;
+    startTime?: number;
+    endTime?: number;
+  }): Promise<{
+    list: IPaymentOrderRecord[];
+    total: number;
+    pageNum: number;
+    pageSize: number;
+  } | null> {
+    this.assertInitialized();
+    const pageNum = Math.max(1, Number(options.pageNum || 1));
+    const pageSize = Math.max(1, Math.min(100, Number(options.pageSize || 20)));
+    const filter = this.buildDappidOrderFilter(options);
+    if (!filter) {
+      return null;
+    }
+    const dappid = String(
+      options.dappid || this.dcContext.appInfo.appId || "",
+    ).trim();
+    const authToken = await this.buildOrderQueryAuthToken(
+      ORDER_QUERY_OP_BY_DAPPID,
+      "",
+      dappid,
+    );
+    const grpcClient = await this.getPayGrpcClient(authToken);
+    const pbReq = pb.GetPayOrdersByDappidRequest.create({
+      dappid,
+      pageNum,
+      pageSize,
+      filter,
+    });
+    const requestBytes = pb.GetPayOrdersByDappidRequest.encode(pbReq).finish();
+    const responseBytes = await grpcClient.unaryCall(
+      "/pb.PayService/GetPayOrdersByDappid",
+      requestBytes,
+      30000,
+    );
+    const resp = pb.ListPayOrdersResponse.decode(responseBytes);
+    if (Number(resp?.code || 0) !== 0) {
+      throw new Error(resp?.msg || "应用订单查询失败");
+    }
+
+    const orderList = Array.isArray(resp?.data) ? resp.data : [];
+    return {
+      list: this.normalizeOrderRecords(orderList, new Map()),
+      total: Number(resp?.total || 0),
+      pageNum,
+      pageSize,
+    };
+  }
+
+  /**
+   * 按应用维度统计订单（笔数/已支付笔数/已支付金额）。
+   * 与列表同过滤条件同口径，金额只统计已支付订单。
+   * 鉴权与订单列表一致：必须是应用 owner 或配置的统计管理员。
+   */
+  async statsOrdersByDappid(options: {
+    dappid?: string;
+    priceKey?: string;
+    pkgId?: number;
+    payStatus?: number;
+    startTime?: number;
+    endTime?: number;
+  }): Promise<{
+    totalOrders: number;
+    paidOrders: number;
+    paidAmount: number;
+  }> {
+    this.assertInitialized();
+    const filter = this.buildDappidOrderFilter(options);
+    if (!filter) {
+      return { totalOrders: 0, paidOrders: 0, paidAmount: 0 };
+    }
+    const dappid = String(
+      options.dappid || this.dcContext.appInfo.appId || "",
+    ).trim();
+
+    const authToken = await this.buildOrderQueryAuthToken(
+      ORDER_QUERY_OP_BY_DAPPID,
+      "",
+      dappid,
+    );
+    const grpcClient = await this.getPayGrpcClient(authToken);
+    const pbReq = pb.GetPayOrderStatsByDappidRequest.create({
+      dappid,
+      filter,
+    });
+    const requestBytes = pb.GetPayOrderStatsByDappidRequest.encode(
+      pbReq,
+    ).finish();
+    const responseBytes = await grpcClient.unaryCall(
+      "/pb.PayService/GetPayOrderStatsByDappid",
+      requestBytes,
+      30000,
+    );
+    const statsResp = pb.GetPayOrderStatsByDappidResponse.decode(responseBytes);
+    if (Number(statsResp?.code || 0) !== 0) {
+      throw new Error(statsResp?.msg || "应用订单统计失败");
+    }
+    const data = statsResp?.data || {};
+    return {
+      totalOrders: Number(data.totalOrders || 0),
+      paidOrders: Number(data.paidOrders || 0),
+      paidAmount: Number(data.paidAmount || 0),
+    };
   }
 
   private async getPayGrpcClient(
@@ -434,19 +946,59 @@ export class PayModule implements DCModule, IPayOperations {
     );
   }
 
+  /**
+   * 获取支付网关订单账本写入者配置。
+   * 该发现流程只使用 libp2p gRPC，不依赖浏览器 HTTP/CORS。
+   */
+  async getPaymentLedgerWriter(): Promise<IPaymentLedgerWriterConfig> {
+    const grpcClient = await this.getPayGrpcClient();
+    const request = pb.GetPaymentLedgerWriterRequest.create({});
+    const requestBytes = pb.GetPaymentLedgerWriterRequest.encode(request).finish();
+    const responseBytes = await grpcClient.unaryCall(
+      "/pb.PayService/GetPaymentLedgerWriter",
+      requestBytes,
+      15000,
+    );
+    const response = pb.GetPaymentLedgerWriterResponse.decode(responseBytes);
+    if (Number(response?.code || 0) !== 0) {
+      throw new Error(response?.msg || "获取支付订单账本写入者配置失败");
+    }
+
+    const theme = String(response?.theme || "").trim();
+    const writerPubkey = String(response?.writerPubkey || "").trim();
+    if (!theme || !writerPubkey) {
+      throw new Error("支付网关返回的订单账本写入者配置不完整");
+    }
+
+    return {
+      theme,
+      writerPubkey,
+    };
+  }
+
   private async getPackagesFromPayPeer(
     pkgType: number,
     appid?: string,
     scene?: string,
+    recommender?: string,
+    promotionCatalog: boolean = false,
   ): Promise<pb.PackageInfo[]> {
     const grpcClient = await this.getPayGrpcClient();
     const normalizedScene = String(scene || "").trim();
 
+    const hostname =
+      typeof window !== "undefined" ? String(window.location.hostname || "") : "";
+    const isGlobalDomain = hostname.endsWith("nowcode.ai");
     const requestObj: any = {
       pkgType,
-      lang: "zh",
-      currency: "CNY",
+      lang: isGlobalDomain ? "en" : "zh",
+      currency: isGlobalDomain ? "USD" : "CNY",
       appid: appid || "",
+      account: promotionCatalog ? "" : this.getCurrentAccount(),
+      recommender: promotionCatalog
+        ? String(recommender || this.getCurrentPubkey()).trim()
+        : this.resolveRecommender(recommender, appid),
+      promotionCatalog,
     };
     if (normalizedScene) {
       requestObj.scene = normalizedScene;
@@ -460,6 +1012,9 @@ export class PayModule implements DCModule, IPayOperations {
       30000,
     );
     const response = pb.GetPackagesResponse.decode(responseBytes);
+    if (Number(response?.code || 0) !== 0) {
+      throw new Error(response?.msg || "套餐列表查询失败");
+    }
     const list = (response.data as pb.PackageInfo[]) || [];
     if (normalizedScene) {
       return list.filter((p: any) => p.scene === normalizedScene);
@@ -482,6 +1037,7 @@ export class PayModule implements DCModule, IPayOperations {
     isRenew?: boolean;
     oldNo?: number;
     priceKey?: string;
+    recommender?: string;
   }): Promise<string> {
     const pkgId = Number(options.packageId || 0);
     if (!Number.isFinite(pkgId) || pkgId <= 0) {
@@ -489,8 +1045,12 @@ export class PayModule implements DCModule, IPayOperations {
     }
 
     const grpcClient = await this.getPayGrpcClient();
+    const account = String(options.account || this.getCurrentAccount()).trim();
+    if (!account) {
+      throw new Error("当前付款账号不可用，请先登录");
+    }
     const request = pb.CreateOrderRequest.create({
-      account: String(options.account || ""),
+      account,
       pkgId,
       description: String(options.packageName || "商品支付"),
       amount: pb.AmountInfo.create({
@@ -502,6 +1062,10 @@ export class PayModule implements DCModule, IPayOperations {
       isRenew: options.isRenew === true,
       oldNo: Number(options.oldNo || 0),
       priceKey: String(options.priceKey || ""),
+      recommender: this.resolveRecommender(
+        options.recommender,
+        options.dappid || this.dcContext.appInfo.appId,
+      ),
     });
     const requestBytes = pb.CreateOrderRequest.encode(request).finish();
     const responseBytes = await grpcClient.unaryCall(
@@ -589,6 +1153,13 @@ export class PayModule implements DCModule, IPayOperations {
       .map((item) => {
         const packageId = String(item.pkgId || "");
         const packageCode = String(item.pkgId || "");
+        const requireRecommenderLevel = Math.max(
+          0,
+          Math.trunc(Number((item as any).requireRecommenderLevel || 0)),
+        );
+        const requireRecommender =
+          Boolean((item as any).requireRecommender) ||
+          requireRecommenderLevel > 0;
         const rights = parseRights(String((item as any).pkgRights || ""));
         const aiAppid = String(
           rights.appid || rights.ai_appid || item.serviceAppid || "",
@@ -614,6 +1185,9 @@ export class PayModule implements DCModule, IPayOperations {
           currency: String(item.currency || "CNY"),
           serviceAppid: String(item.serviceAppid || ""),
           scene: String(item.scene || ""),
+          theme: String(item.theme || ""),
+          themeAuthor: String(item.themeAuthor || ""),
+          themeAppid: String(item.themeAppid || ""),
           aiAppid: aiAppid || undefined,
           aiAuthor: aiAuthor || undefined,
           aiTheme: aiTheme || undefined,
@@ -631,6 +1205,10 @@ export class PayModule implements DCModule, IPayOperations {
             typeof (item as any).remark !== "undefined"
               ? String((item as any).remark)
               : undefined,
+          firstPayOnly:
+            Boolean((item as any).firstPayOnly) || requireRecommender,
+          requireRecommender,
+          requireRecommenderLevel: requireRecommenderLevel || undefined,
         };
       })
       .filter((item: IRenewPackageInfo) => !!item.packageId);
@@ -646,11 +1224,13 @@ export class PayModule implements DCModule, IPayOperations {
     pkgType: PaymentPackageType,
     serviceAppid?: string,
     scene?: string,
+    recommender?: string,
   ): Promise<IRenewPackageInfo[]> {
     const list = await this.getPackagesFromPayPeer(
       pkgType,
       serviceAppid,
       scene,
+      recommender,
     );
     let normalized = this.normalizePackages(list);
 
@@ -660,7 +1240,46 @@ export class PayModule implements DCModule, IPayOperations {
         return !fromPackage || fromPackage === serviceAppid;
       });
     }
-    return normalized;
+    return normalized.filter(
+      (item: IRenewPackageInfo) => Number(item.pkgType || 0) === Number(pkgType),
+    );
+  }
+
+  /**
+   * 查询当前推荐人可推广的套餐。推广目录不把推荐人当作买家，
+   * 因此不会触发自荐或首次付款历史过滤。
+   */
+  async listPromotablePackages(
+    pkgType: PaymentPackageType | 0,
+    serviceAppid: string,
+    scene?: string,
+    recommender?: string,
+  ): Promise<IRenewPackageInfo[]> {
+    const normalizedAppid = String(serviceAppid || "").trim();
+    if (!normalizedAppid) {
+      throw new Error("查询可推广套餐必须提供 serviceAppid");
+    }
+    const normalizedRecommender = String(
+      recommender || this.getCurrentPubkey(),
+    ).trim();
+    if (!normalizedRecommender) {
+      throw new Error("当前推荐人公钥不可用");
+    }
+    const list = await this.getPackagesFromPayPeer(
+      pkgType,
+      normalizedAppid,
+      scene,
+      normalizedRecommender,
+      true,
+    );
+    return this.normalizePackages(list).filter((item: IRenewPackageInfo) => {
+      const fromPackage = String(item.serviceAppid || "").trim();
+      return (
+        (!fromPackage || fromPackage === normalizedAppid) &&
+        (Number(pkgType) === 0 ||
+          Number(item.pkgType || 0) === Number(pkgType))
+      );
+    });
   }
 
   /**
@@ -714,9 +1333,21 @@ export class PayModule implements DCModule, IPayOperations {
    * @param request 套餐申请内容
    */
   async applyBusinessPackage(request: IPackageApplyRequest): Promise<boolean> {
+    const recommenderLevel = Math.max(
+      0,
+      Math.trunc(Number(request.requireRecommenderLevel || 0)),
+    );
+    const referralPackage =
+      request.requireRecommender === true || recommenderLevel > 0;
+    const normalizedRequest = {
+      ...request,
+      firstPayOnly: request.firstPayOnly === true || referralPackage,
+      requireRecommender: referralPackage,
+      requireRecommenderLevel: recommenderLevel,
+    };
     const timestampSec = Math.floor(Date.now() / 1000);
     const signPayload = this.buildApplyPackageSignPayload(
-      request,
+      normalizedRequest,
       timestampSec,
     );
     const authToken = await this.buildPackageMutationAuthToken(
@@ -754,6 +1385,9 @@ export class PayModule implements DCModule, IPayOperations {
       chainPkgId: Number(request.chainPkgId || 0),
       spaceSize: Number(request.spaceSize || 0),
       remark: String(request.remark || ""),
+      firstPayOnly: normalizedRequest.firstPayOnly,
+      requireRecommender: normalizedRequest.requireRecommender,
+      requireRecommenderLevel: normalizedRequest.requireRecommenderLevel,
     });
 
     const requestBytes = pb.ApplyBussPackageRequest.encode(pbReq).finish();
@@ -848,6 +1482,350 @@ export class PayModule implements DCModule, IPayOperations {
     return true;
   }
 
+  async getRecommenderAppPolicyAccess(
+    serviceAppid: string,
+  ): Promise<IRecommenderAppPolicyAccess> {
+    const normalizedAppid = String(serviceAppid || "").trim();
+    if (!normalizedAppid) {
+      throw new Error("缺少应用 AppID，无法查询推广配置权限");
+    }
+    const timestampSec = Math.floor(Date.now() / 1000);
+    const payload = this.buildRecommenderAppPolicyAccessPayload(
+      normalizedAppid,
+      timestampSec,
+    );
+    const authToken = await this.buildPackageMutationAuthToken(
+      payload,
+      timestampSec,
+    );
+    const grpcClient = await this.getPayGrpcClient(authToken);
+    const request = pb.GetRecommenderAppPolicyAccessRequest.create({
+      serviceAppid: normalizedAppid,
+    });
+    const responseBytes = await grpcClient.unaryCall(
+      "/pb.PayService/GetRecommenderAppPolicyAccess",
+      pb.GetRecommenderAppPolicyAccessRequest.encode(request).finish(),
+      30000,
+    );
+    const response = pb.GetRecommenderAppPolicyAccessResponse.decode(responseBytes);
+    if (Number(response?.code || 0) !== 0) {
+      throw new Error(response?.msg || "查询推广配置权限失败");
+    }
+    return {
+      role: String(response.role || ""),
+      canManagePolicy: Boolean(response.canManagePolicy),
+      canManageManagers: Boolean(response.canManageManagers),
+      ownerPubkey: String(response.ownerPubkey || ""),
+      signerPubkey: String(response.signerPubkey || ""),
+    };
+  }
+
+  async listRecommenderAppPolicies(options: {
+    serviceAppid: string;
+    recommenderPubkey?: string;
+    recommenderLevel?: number;
+    pageNum?: number;
+    pageSize?: number;
+  }): Promise<{ list: IRecommenderAppPolicy[]; total: number }> {
+    const serviceAppid = String(options?.serviceAppid || "").trim();
+    if (!serviceAppid) {
+      throw new Error("缺少应用 AppID，无法查询推广比例");
+    }
+    const recommenderPubkey = String(options?.recommenderPubkey || "").trim();
+    const recommenderLevel = recommenderPubkey
+      ? 0
+      : Math.max(0, Math.trunc(Number(options?.recommenderLevel || 0)));
+    const pageNum = Math.max(1, Math.trunc(Number(options?.pageNum || 1)));
+    const pageSize = Math.max(
+      1,
+      Math.min(100, Math.trunc(Number(options?.pageSize || 20))),
+    );
+    const timestampSec = Math.floor(Date.now() / 1000);
+    const payload = this.buildRecommenderAppPolicyListPayload(
+      serviceAppid,
+      recommenderPubkey,
+      recommenderLevel,
+      pageNum,
+      pageSize,
+      timestampSec,
+    );
+    const authToken = await this.buildPackageMutationAuthToken(payload, timestampSec);
+    const grpcClient = await this.getPayGrpcClient(authToken);
+    const request = pb.ListRecommenderAppPoliciesRequest.create({
+      serviceAppid,
+      recommenderPubkey,
+      recommenderLevel,
+      pageNum,
+      pageSize,
+    });
+    const responseBytes = await grpcClient.unaryCall(
+      "/pb.PayService/ListRecommenderAppPolicies",
+      pb.ListRecommenderAppPoliciesRequest.encode(request).finish(),
+      30000,
+    );
+    const response = pb.ListRecommenderAppPoliciesResponse.decode(responseBytes);
+    if (Number(response?.code || 0) !== 0) {
+      throw new Error(response?.msg || "查询推广比例失败");
+    }
+    const list = Array.from(response.data || []).map((item) => ({
+      id: Number(item.id || 0),
+      serviceAppid: String(item.serviceAppid || ""),
+      recommenderPubkey: String(item.recommenderPubkey || ""),
+      recommenderLevel: Number(item.recommenderLevel || 0),
+      hasFirstPayRatio: Boolean(item.hasFirstPayRatio),
+      firstPayRatio: Number(item.firstPayRatio || 0),
+      hasSubsequentPayRatio: Boolean(item.hasSubsequentPayRatio),
+      subsequentPayRatio: Number(item.subsequentPayRatio || 0),
+      remark: String(item.remark || ""),
+      createTime: String(item.createTime || ""),
+      updateTime: String(item.updateTime || ""),
+    }));
+    return { list, total: Number(response.total || 0) };
+  }
+
+  async upsertRecommenderAppPolicy(
+    input: IRecommenderAppPolicyInput,
+  ): Promise<boolean> {
+    const normalized: IRecommenderAppPolicyInput = {
+      serviceAppid: String(input?.serviceAppid || "").trim(),
+      recommenderPubkey: String(input?.recommenderPubkey || "").trim(),
+      recommenderLevel: Math.max(0, Math.trunc(Number(input?.recommenderLevel || 0))),
+      hasFirstPayRatio: input?.hasFirstPayRatio === true,
+      firstPayRatio: Number(input?.firstPayRatio || 0),
+      hasSubsequentPayRatio: input?.hasSubsequentPayRatio === true,
+      subsequentPayRatio: Number(input?.subsequentPayRatio || 0),
+      remark: String(input?.remark || "").trim(),
+    };
+    if (!normalized.serviceAppid) {
+      throw new Error("缺少应用 AppID，无法保存推广比例");
+    }
+    const timestampSec = Math.floor(Date.now() / 1000);
+    const payload = this.buildRecommenderAppPolicyUpsertPayload(
+      normalized,
+      timestampSec,
+    );
+    const authToken = await this.buildPackageMutationAuthToken(payload, timestampSec);
+    const grpcClient = await this.getPayGrpcClient(authToken);
+    const request = pb.UpsertRecommenderAppPolicyRequest.create({
+      serviceAppid: normalized.serviceAppid,
+      recommenderPubkey: normalized.recommenderPubkey,
+      recommenderLevel: normalized.recommenderLevel,
+      hasFirstPayRatio: normalized.hasFirstPayRatio,
+      firstPayRatio: normalized.firstPayRatio,
+      hasSubsequentPayRatio: normalized.hasSubsequentPayRatio,
+      subsequentPayRatio: normalized.subsequentPayRatio,
+      remark: normalized.remark,
+    });
+    const responseBytes = await grpcClient.unaryCall(
+      "/pb.PayService/UpsertRecommenderAppPolicy",
+      pb.UpsertRecommenderAppPolicyRequest.encode(request).finish(),
+      30000,
+    );
+    const response = pb.RecommenderAppPolicyMutationResponse.decode(responseBytes);
+    if (Number(response?.code || 0) !== 0) {
+      throw new Error(response?.msg || "保存推广比例失败");
+    }
+    return true;
+  }
+
+  async listRecommenderLevelDefinitions(options: {
+    serviceAppid: string;
+    pageNum?: number;
+    pageSize?: number;
+  }): Promise<{ list: IRecommenderLevelDefinition[]; total: number }> {
+    const serviceAppid = String(options?.serviceAppid || "").trim();
+    if (!serviceAppid) {
+      throw new Error("缺少应用 AppID，无法查询推荐等级目录");
+    }
+    const pageNum = Math.max(1, Math.trunc(Number(options?.pageNum || 1)));
+    const pageSize = Math.max(1, Math.min(100, Math.trunc(Number(options?.pageSize || 100))));
+    const timestampSec = Math.floor(Date.now() / 1000);
+    const payload = this.buildRecommenderLevelDefinitionListPayload(serviceAppid, pageNum, pageSize, timestampSec);
+    const authToken = await this.buildPackageMutationAuthToken(payload, timestampSec);
+    const grpcClient = await this.getPayGrpcClient(authToken);
+    const request = pb.ListRecommenderLevelDefinitionsRequest.create({ serviceAppid, pageNum, pageSize });
+    const responseBytes = await grpcClient.unaryCall(
+      "/pb.PayService/ListRecommenderLevelDefinitions",
+      pb.ListRecommenderLevelDefinitionsRequest.encode(request).finish(),
+      30000,
+    );
+    const response = pb.ListRecommenderLevelDefinitionsResponse.decode(responseBytes);
+    if (Number(response?.code || 0) !== 0) {
+      throw new Error(response?.msg || "查询推荐等级目录失败");
+    }
+    const list = Array.from(response.data || []).map((item) => ({
+      id: Number(item.id || 0),
+      level: Number(item.level || 0),
+      name: String(item.name || ""),
+      description: String(item.description || ""),
+      remark: String(item.remark || ""),
+      createTime: String(item.createTime || ""),
+      updateTime: String(item.updateTime || ""),
+    }));
+    return { list, total: Number(response.total || 0) };
+  }
+
+  async deleteRecommenderAppPolicy(
+    serviceAppid: string,
+    recommenderPubkey = "",
+    recommenderLevel = 0,
+  ): Promise<boolean> {
+    const normalizedAppid = String(serviceAppid || "").trim();
+    const normalizedPubkey = String(recommenderPubkey || "").trim();
+    const normalizedLevel = normalizedPubkey
+      ? 0
+      : Math.max(0, Math.trunc(Number(recommenderLevel || 0)));
+    if (!normalizedAppid) {
+      throw new Error("缺少应用 AppID，无法删除推广比例");
+    }
+    const timestampSec = Math.floor(Date.now() / 1000);
+    const payload = this.buildRecommenderAppPolicyDeletePayload(
+      normalizedAppid,
+      normalizedPubkey,
+      normalizedLevel,
+      timestampSec,
+    );
+    const authToken = await this.buildPackageMutationAuthToken(payload, timestampSec);
+    const grpcClient = await this.getPayGrpcClient(authToken);
+    const request = pb.DeleteRecommenderAppPolicyRequest.create({
+      serviceAppid: normalizedAppid,
+      recommenderPubkey: normalizedPubkey,
+      recommenderLevel: normalizedLevel,
+    });
+    const responseBytes = await grpcClient.unaryCall(
+      "/pb.PayService/DeleteRecommenderAppPolicy",
+      pb.DeleteRecommenderAppPolicyRequest.encode(request).finish(),
+      30000,
+    );
+    const response = pb.RecommenderAppPolicyMutationResponse.decode(responseBytes);
+    if (Number(response?.code || 0) !== 0) {
+      throw new Error(response?.msg || "删除推广比例失败");
+    }
+    return true;
+  }
+
+  async listRecommenderAppManagers(options: {
+    serviceAppid: string;
+    managerPubkey?: string;
+    pageNum?: number;
+    pageSize?: number;
+  }): Promise<{ list: IRecommenderAppManager[]; total: number }> {
+    const serviceAppid = String(options?.serviceAppid || "").trim();
+    const managerPubkey = String(options?.managerPubkey || "").trim();
+    const pageNum = Math.max(1, Math.trunc(Number(options?.pageNum || 1)));
+    const pageSize = Math.max(
+      1,
+      Math.min(100, Math.trunc(Number(options?.pageSize || 20))),
+    );
+    if (!serviceAppid) {
+      throw new Error("缺少应用 AppID，无法查询授权用户");
+    }
+    const timestampSec = Math.floor(Date.now() / 1000);
+    const payload = this.buildRecommenderAppManagerListPayload(
+      serviceAppid,
+      managerPubkey,
+      pageNum,
+      pageSize,
+      timestampSec,
+    );
+    const authToken = await this.buildPackageMutationAuthToken(payload, timestampSec);
+    const grpcClient = await this.getPayGrpcClient(authToken);
+    const request = pb.ListRecommenderAppManagersRequest.create({
+      serviceAppid,
+      managerPubkey,
+      pageNum,
+      pageSize,
+    });
+    const responseBytes = await grpcClient.unaryCall(
+      "/pb.PayService/ListRecommenderAppManagers",
+      pb.ListRecommenderAppManagersRequest.encode(request).finish(),
+      30000,
+    );
+    const response = pb.ListRecommenderAppManagersResponse.decode(responseBytes);
+    if (Number(response?.code || 0) !== 0) {
+      throw new Error(response?.msg || "查询推广配置授权用户失败");
+    }
+    const list = Array.from(response.data || []).map((item) => ({
+      id: Number(item.id || 0),
+      serviceAppid: String(item.serviceAppid || ""),
+      managerPubkey: String(item.managerPubkey || ""),
+      grantedBy: String(item.grantedBy || ""),
+      grantedByType: String(item.grantedByType || ""),
+      remark: String(item.remark || ""),
+      createTime: String(item.createTime || ""),
+      updateTime: String(item.updateTime || ""),
+    }));
+    return { list, total: Number(response.total || 0) };
+  }
+
+  async upsertRecommenderAppManager(
+    input: IRecommenderAppManagerInput,
+  ): Promise<boolean> {
+    const normalized: IRecommenderAppManagerInput = {
+      serviceAppid: String(input?.serviceAppid || "").trim(),
+      managerPubkey: String(input?.managerPubkey || "").trim(),
+      remark: String(input?.remark || "").trim(),
+    };
+    if (!normalized.serviceAppid || !normalized.managerPubkey) {
+      throw new Error("应用 AppID 和授权用户 Pubkey 不能为空");
+    }
+    const timestampSec = Math.floor(Date.now() / 1000);
+    const payload = this.buildRecommenderAppManagerUpsertPayload(
+      normalized,
+      timestampSec,
+    );
+    const authToken = await this.buildPackageMutationAuthToken(payload, timestampSec);
+    const grpcClient = await this.getPayGrpcClient(authToken);
+    const request = pb.UpsertRecommenderAppManagerRequest.create({
+      serviceAppid: normalized.serviceAppid,
+      managerPubkey: normalized.managerPubkey,
+      remark: normalized.remark,
+    });
+    const responseBytes = await grpcClient.unaryCall(
+      "/pb.PayService/UpsertRecommenderAppManager",
+      pb.UpsertRecommenderAppManagerRequest.encode(request).finish(),
+      30000,
+    );
+    const response = pb.RecommenderAppManagerMutationResponse.decode(responseBytes);
+    if (Number(response?.code || 0) !== 0) {
+      throw new Error(response?.msg || "授权推广配置管理员失败");
+    }
+    return true;
+  }
+
+  async deleteRecommenderAppManager(
+    serviceAppid: string,
+    managerPubkey: string,
+  ): Promise<boolean> {
+    const normalizedAppid = String(serviceAppid || "").trim();
+    const normalizedPubkey = String(managerPubkey || "").trim();
+    if (!normalizedAppid || !normalizedPubkey) {
+      throw new Error("应用 AppID 和授权用户 Pubkey 不能为空");
+    }
+    const timestampSec = Math.floor(Date.now() / 1000);
+    const payload = this.buildRecommenderAppManagerDeletePayload(
+      normalizedAppid,
+      normalizedPubkey,
+      timestampSec,
+    );
+    const authToken = await this.buildPackageMutationAuthToken(payload, timestampSec);
+    const grpcClient = await this.getPayGrpcClient(authToken);
+    const request = pb.DeleteRecommenderAppManagerRequest.create({
+      serviceAppid: normalizedAppid,
+      managerPubkey: normalizedPubkey,
+    });
+    const responseBytes = await grpcClient.unaryCall(
+      "/pb.PayService/DeleteRecommenderAppManager",
+      pb.DeleteRecommenderAppManagerRequest.encode(request).finish(),
+      30000,
+    );
+    const response = pb.RecommenderAppManagerMutationResponse.decode(responseBytes);
+    if (Number(response?.code || 0) !== 0) {
+      throw new Error(response?.msg || "取消推广配置管理员授权失败");
+    }
+    return true;
+  }
+
   /**
    * 将当前页面标记为支付回跳页。
    * @param scene 支付场景
@@ -855,6 +1833,8 @@ export class PayModule implements DCModule, IPayOperations {
    */
   markCurrentUrlAsPayReturn(scene?: PaymentGatewayScene): string {
     const url = new URL(globalThis.window.location.href);
+    url.searchParams.delete(this.returnOrderKey);
+    url.searchParams.delete(this.returnOriginOrderKey);
     url.searchParams.set(this.returnFlagKey, "1");
     if (scene) {
       url.searchParams.set(this.returnSceneKey, scene);
@@ -888,7 +1868,12 @@ export class PayModule implements DCModule, IPayOperations {
     try {
       const url = new URL(globalThis.window.location.href);
       let changed = false;
-      [this.returnFlagKey, this.returnSceneKey].forEach((key) => {
+      [
+        this.returnFlagKey,
+        this.returnSceneKey,
+        this.returnOrderKey,
+        this.returnOriginOrderKey,
+      ].forEach((key) => {
         if (url.searchParams.has(key)) {
           url.searchParams.delete(key);
           changed = true;
