@@ -1017,6 +1017,30 @@ if (memberError || memberStatus !== 0) {
 
 ## 消息与 RTM
 
+### DC 直接消息 (`dc.message`)
+
+已初始化 DC 的页面可通过同一个 libp2p 节点直接收发在线消息，不需要钱包登录，不经过 RTM 或消息箱：
+
+```ts
+const off = dc.message.onDirectMessage("video-cut/v1", ({ peerId, message }) => {
+  // peerId 来自经过认证的 libp2p 连接；业务层应检查允许的发送方。
+  console.log(peerId, message);
+});
+console.log(dc.message.getDirectPeerId());
+console.log(dc.message.getDirectAddresses()); // 将可达 multiaddr 提供给对端
+await dc.message.sendDirectMessage(
+  "/.../p2p/receiver-peer-id", // 或地址簿中已知的 Peer ID，不是钱包公钥
+  "video-cut/v1",
+  JSON.stringify({ kind: "command", id: "unique-id" }),
+  { timeoutMs: 10000, signal: abortController.signal },
+);
+off();
+```
+
+协议为 `/dc/direct-message/1.0.0`，每条 JSON 帧上限 64 KiB。发送成功仅确认对端存在对应主题的监听，不代表业务执行成功；结果应另发消息回传。双方必须支持此协议，并有可用的 DC/WebRTC/中继连接。断线时直接消息失败，不自动转消息箱。
+
+同源多个独立页面应在 `new DC({...})` 中分别传入不同的 `nodeNamespace`（例如 `video-cut-a`、`video-cut-b`），隔离节点私钥及 Helia 存储。不传时保持原来的存储名称；同一 namespace 不适合同时创建多个节点实例。
+
 ### 离线消息箱 (`dc.message`)
 
 消息箱适合通知和无需保持在线的私信：
@@ -1035,7 +1059,12 @@ if (sendError) throw sendError;
 
 const [inbox, inboxError] = await message.getMsgFromUserBox(20);
 if (inboxError) throw inboxError;
-console.log(messageId, inbox);
+for (const item of inbox || []) {
+  // 接受原始 protobuf 字段或 toJSON() 的 base64 字段，验签、检查接收者/应用后解密。
+  const { sender, message: text, id } = await message.decodeUserBoxMessage(item);
+  console.log(sender, text, id);
+}
+console.log(messageId);
 ```
 
 ### 在线实时消息 (`dc.rtm`)
@@ -1076,7 +1105,9 @@ console.log("online:", online);
 await rtm.logout();
 ```
 
-`sendMessageToPeer` 的第四个参数为 `true` 时，实时发送或 ACK 失败会尝试转入 `dc.message` 离线消息箱；返回 `offline` 表示走了该兜底路径，不表示对方已经实时收到。
+`sendMessageToPeer` 的第四个参数为 `true` 时，实时发送或 ACK 失败会尝试转入 `dc.message` 离线消息箱；返回 `offline` 表示消息箱写入成功，不表示对方已经收到或执行业务；写入失败（包括 `[null, error]`）返回 `failed`。接收方需主动调用 `getMsgFromUserBox` 并解码处理；RTM 登录不会自动消费消息箱。业务方应使用稳定命令 ID 做持久化去重，因为 ACK 丢失可能导致在线与离线重复投递。
+
+RTM 的 ACK 标识现按完整消息的 SHA-256 计算，避免相同前缀的 JSON 命令互相确认；通信双方应一并更新 SDK，旧版仅按前 16 字节确认的客户端与新版混用会导致 ACK 超时并可能触发离线兜底。
 
 RTM 本身只提供登录、点对点发送、在线状态和事件监听。频道邀请、通话和群组会话由 RTC/白板模块提供，不存在 `rtm.createPeerChannel()` 或 `rtm.subscribeChannel()`。
 

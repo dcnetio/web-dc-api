@@ -102,12 +102,14 @@ export class DC implements DCContext {
     swUrl?: string;
     logLevel?: LogLevel;
     names?: string[];
+    /** Isolate libp2p identity and stores for independent apps on the same origin. */
+    nodeNamespace?: string;
   }) {
     this.blockChainAddr = options.wssUrl;
     this.backChainAddr = options.backWssUrl;
     this.swUrl = options.swUrl || "";
     this.dcChain = new ChainUtil();
-    this.dcutil = new DcUtil(this.dcChain);
+    this.dcutil = new DcUtil(this.dcChain, options.nodeNamespace);
     // //todo 发布注释 remove
     //  this.dcutil.defaultPeerId = "12D3KooWEGzh4AcbJrfZMfQb63wncBUpscMEEyiMemSWzEnjVCPf";
     // //todo remove end

@@ -64,7 +64,7 @@ export class MessageClient {
       if (error.message.indexOf(Errors.INVALID_TOKEN.message) != -1) {
         // try to get token
         const token = await this.receiverClient.GetToken(
-          this.context.appInfo.appId || '',
+          new TextDecoder().decode(userMsg.appId),
           this.context.getPublicKey().string(),
           (payload: Uint8Array): Promise<Uint8Array> => {
             return this.context.sign(payload);
