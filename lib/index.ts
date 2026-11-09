@@ -59,11 +59,13 @@ declare global {
     errors: any[];
   }
 
-  var AggregateError: {
+  interface AggregateErrorConstructor {
     new (errors: Iterable<any>, message?: string): AggregateError;
     (errors: Iterable<any>, message?: string): AggregateError;
     readonly prototype: AggregateError;
-  };
+  }
+
+  var AggregateError: AggregateErrorConstructor;
 
   function queueMicrotask(callback: () => void): void;
 }
@@ -421,6 +423,8 @@ if (typeof queueMicrotask !== "function") {
   };
 }
 export { DC } from "./dc";
+export { DirectMessageClient, DIRECT_MESSAGE_PROTOCOL } from './implements/message/direct';
+export type { DirectMessage, DirectMessageHandler } from './implements/message/direct';
 export {
   VirtualAccountInitializationError,
   type VirtualAccountInitializationStage,
