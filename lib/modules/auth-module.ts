@@ -645,6 +645,7 @@ export class AuthModule implements DCModule, IAuthOperations {
   async generateAppAccount(
     appId: string,
     mnemonic: string,
+    options: { signal?: AbortSignal } = {},
   ): Promise<[string | null, Error | null]> {
     try {
       this.assertInitialized();
@@ -652,6 +653,7 @@ export class AuthModule implements DCModule, IAuthOperations {
       const [pubKeyStr, err] = await accountManager.generateAppAccount(
         appId,
         mnemonic,
+        options,
       );
       if (err !== null) {
         return [null, err];

@@ -90,6 +90,7 @@ export interface IAuthOperations {
   generateAppAccount(
     appId: string,
     mnemonic: string,
+    options?: { signal?: AbortSignal },
   ): Promise<[string | null, Error | null]>;
 
   /**

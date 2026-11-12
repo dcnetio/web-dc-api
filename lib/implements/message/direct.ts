@@ -85,7 +85,9 @@ export class DirectMessageClient {
 
   private async identityCID(identity: string) {
     if (!identity || identity.length > 1024) throw new Error('Invalid direct identity');
-    return CID.createV1(0x55, await sha256.digest(new TextEncoder().encode('/dc/direct-identity/v1/' + identity)));
+    // multiformats 13/14 share the CID binary interface; libp2p's newer types
+    // narrow its byte buffers to ArrayBuffer. This CID uses only local bytes.
+    return CID.createV1(0x55, await sha256.digest(new TextEncoder().encode('/dc/direct-identity/v1/' + identity))) as unknown as Parameters<Libp2p['contentRouting']['provide']>[0];
   }
 
   /** Discovery hints only: applications MUST authenticate the discovered wallet and peer. */

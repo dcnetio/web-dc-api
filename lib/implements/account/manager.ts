@@ -1,5 +1,5 @@
 import type { Multiaddr } from "@multiformats/multiaddr";
-import { ChainUtil } from "../../common/chain";
+import { ChainUtil, Errors as ChainErrors } from "../../common/chain";
 import { DcUtil } from "../../common/dcutil";
 import { DCConnectInfo, NFTBindStatus, User } from "../../common/types/types";
 import { AccountClient } from "./client";
@@ -486,154 +486,105 @@ export class AccountManager {
    */
   async generateAppAccount(
     appId: string,
-    mnemonic: string
+    mnemonic: string,
+    options: { signal?: AbortSignal } = {},
   ): Promise<[string | null, Error | null]> {
-    if (!mnemonic) {
-      return [null, new AccountError("Mnemonic is required")];
-    }
-    if (!appId) {
-      return [null, new AccountError("App ID is required")];
-    }
-    if (!this.context.connectedDc.nodeAddr) {
-      return [null, new AccountError("No connected node")];
-    }
-    let subPrivateKey: Ed25519PrivKey;
+    const signal = options.signal;
+    let application: Ed25519PrivKey | undefined;
+    let parent: Ed25519PrivKey | undefined;
+    let registrationClient: Client | undefined;
+    const active = () => signal?.throwIfAborted();
+    // Chain RPC has no AbortSignal API. Stop waiting on cancellation while
+    // consuming any later rejection from the underlying read-only request.
+    const read = <T>(operation: Promise<T>): Promise<T> => {
+      if (!signal) return operation;
+      return new Promise<T>((resolve, reject) => {
+        const abort = () => reject(signal.reason || new Error("Registration cancelled"));
+        signal.addEventListener("abort", abort, { once: true });
+        operation.then(value => { signal.removeEventListener("abort", abort); resolve(value); },
+          error => { signal.removeEventListener("abort", abort); reject(error); });
+        if (signal.aborted) abort();
+      });
+    };
     try {
-      // 生成有效的应用子账号
-      const keymanager = new KeyManager();
-      subPrivateKey = await keymanager.getEd25519KeyFromMnemonic(
-        mnemonic,
-        appId
-      );
-      // 获取公钥
-      const subPubkey = subPrivateKey.publicKey;
-      const existFlag = await this.isAppAccountExists(subPubkey.toString());
-      if (existFlag) {
-        return [subPrivateKey.string(), null];
-      }
-      // 获取当前区块高度
-      const blockHeight = await this.chainUtil?.getBlockHeight();
-      if (blockHeight === undefined) {
-        return [null, new AccountError("Failed to get blockchain height")];
-      }
-      // 获取服务器节点ID
-      const serverPidStr = getPeerIdString(this.context.connectedDc.nodeAddr);
-      if (!serverPidStr) {
-        return [null, new AccountError("No connected peer ID")];
-      }
-      const serverPidBytes = new TextEncoder().encode(serverPidStr);
-
-      // 生成签名数据
-      const hvalue = uint32ToLittleEndianBytes(blockHeight);
-
-      // 组合预签名数据: subPubkey + blockHeight + peerid
-      const preSign = new Uint8Array(
-        subPubkey.raw.length + hvalue.length + serverPidBytes.length
-      );
-
-      let offset = 0;
-      preSign.set(subPubkey.raw, offset);
-      offset += subPubkey.raw.length;
-      preSign.set(hvalue, offset);
-      offset += hvalue.length;
-      preSign.set(serverPidBytes, offset);
-
-      // 使用父私钥签名
-      const privateKey = await keymanager.getEd25519KeyFromMnemonic(
-        mnemonic,
-        ""
-      );
-      const signature = privateKey.sign(preSign);
-      if (!signature) {
-        return [
-          null,
-          new AccountError("Failed to sign with parent private key"),
-        ];
-      }
-
-      // 获取token
-      if (!this.context.connectedDc.client) {
-        throw [null, Errors.ErrNoAccountPeerConnected];
-      }
-      if (this.context.connectedDc.client.token == "") {
-        const token = await this.context.connectedDc.client.GetToken(
-          this.context.appInfo.appId || "",
-          privateKey.publicKey.string(),
-          async (payload: Uint8Array): Promise<Uint8Array> => {
-            return privateKey.sign(payload);
-          }
-        );
-        if (!token) {
-          return [null, new AccountError("Failed to get token")];
-        }
-      }
-
-      // 创建请求对象
-      const req = {
-        subpubkey: subPubkey.raw,
-        blockheight: blockHeight,
-        peerid: serverPidBytes,
-        signature: signature,
-      };
-
-      const client = new AccountClient(this.context.connectedDc.client);
-      // 添加子公钥
-      await client.addSubPubkey(req);
-      // Wait for app account creation
-      let waitCount = 0;
-      while (true) {
-        // Check if app account exists
+      active();
+      if (!mnemonic || !appId) throw new AccountError("Mnemonic and app ID are required");
+      // Capture a connection for this request. Parent registration must not
+      // change the active wallet's client, token, app information or signer.
+      const { nodeAddr, client: currentClient } = this.context.connectedDc || {};
+      if (!nodeAddr || !currentClient) throw Errors.ErrNoDcPeerConnected;
+      const chain = this.chainUtil;
+      if (!chain) throw Errors.ErrChainUtilIsNull;
+      const keys = new KeyManager();
+      application = await keys.getEd25519KeyFromMnemonic(mnemonic, appId);
+      active();
+      parent = await keys.getEd25519KeyFromMnemonic(mnemonic, "");
+      active();
+      const parentAccount = `0x${parent.publicKey.toString()}`.toLowerCase();
+      const applicationAccount = `0x${application.publicKey.toString()}`;
+      const isRegistered = async (): Promise<boolean> => {
+        active();
+        let user: User | null;
         try {
-          const accountExists = await this.isAppAccountExists(
-            subPubkey.toString()
-          );
-          if (accountExists) {
-            break;
-          }
-        } catch (err) {
-          console.warn("Error checking app account status:", err);
+          user = await read(chain.getUserInfoWithAccount(applicationAccount));
+        } catch (error) {
+          active();
+          if (error === ChainErrors.ErrUserInfoIsNull || error === ChainErrors.ErrWalletAccountStorageIsNull) return false;
+          throw error;
         }
-        // Sleep for 1 second
-        await new Promise((resolve) => setTimeout(resolve, 1000));
-        waitCount++;
-        if (waitCount > 30) {
-          try {
-            const accountExists = await this.isAppAccountExists(
-              subPubkey.toString()
-            );
-            if (accountExists) {
-              break;
-            }
-          } catch (err) {
-            // Ignore error on final check
-          }
-          // Timeout after ~30 seconds
-          return [null, new AccountError("Wait app account create timeout")];
+        active();
+        if (!user) return false;
+        if (user.parentAccount?.toLowerCase() !== parentAccount) {
+          throw new AccountError("Application account belongs to another parent");
         }
+        return true;
+      };
+      if (await isRegistered()) return [application.string(), null];
+      const height = await read(chain.getBlockHeight());
+      active();
+      if (height === undefined) throw new AccountError("Failed to get blockchain height");
+      const peer = getPeerIdString(nodeAddr);
+      if (!peer) throw Errors.ErrNodeAddrIsNull;
+      const peerBytes = new TextEncoder().encode(peer);
+      const heightBytes = uint32ToLittleEndianBytes(height);
+      const payload = new Uint8Array(application.publicKey.raw.length + heightBytes.length + peerBytes.length);
+      payload.set(application.publicKey.raw);
+      payload.set(heightBytes, application.publicKey.raw.length);
+      payload.set(peerBytes, application.publicKey.raw.length + heightBytes.length);
+      const signature = parent.sign(payload);
+      registrationClient = new Client(currentClient.p2pNode, currentClient.blockstore, nodeAddr, currentClient.protocol);
+      const signer = parent;
+      const token = await registrationClient.GetToken(appId, parent.publicKey.string(), async data => {
+        active();
+        return signer.sign(data);
+      }, undefined, signal);
+      active();
+      if (!token) throw new AccountError("Failed to get parent token");
+      await new AccountClient(registrationClient).addSubPubkey({
+        subpubkey: application.publicKey.raw, blockheight: height, peerid: peerBytes, signature,
+      }, signal);
+      active();
+      for (let attempt = 0; attempt <= 30; attempt++) {
+        if (await isRegistered()) return [application.string(), null];
+        if (attempt === 30) break;
+        // Abort polling promptly; never submit or return a key after cancel.
+        await new Promise<void>((resolve, reject) => {
+          const abort = () => { clearTimeout(timer); reject(signal?.reason || new Error("Registration cancelled")); };
+          const timer = setTimeout(() => { signal?.removeEventListener("abort", abort); resolve(); }, 1000);
+          signal?.addEventListener("abort", abort, { once: true });
+          if (signal?.aborted) abort();
+        });
       }
-      // 返回编码后的私钥
-      return [subPrivateKey.string(), null];
+      throw new AccountError("Wait app account create timeout");
     } catch (error) {
-      console.warn("Failed to generate app account:", error);
       return [null, error instanceof Error ? error : new Error(String(error))];
+    } finally {
+      parent?.raw.fill(0);
+      application?.raw.fill(0);
+      await registrationClient?.ClearToken();
     }
   }
 
-  /**
-   * Check if an application account exists
-   * @param pubkeyStr The public key string of the account to check
-   * @returns True if the account exists, false otherwise
-   */
-  private async isAppAccountExists(pubkeyStr: string): Promise<boolean> {
-    try {
-      const account =
-        pubkeyStr.indexOf("0x") === 0 ? pubkeyStr : "0x" + pubkeyStr;
-      const user = await this.context.dcChain?.getUserInfoWithAccount(account);
-      return !!user;
-    } catch (error) {
-      return false;
-    }
-  }
   /**
    * 获取用户默认数据库
    * @param threadId 数据库ID
