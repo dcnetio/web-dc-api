@@ -39,6 +39,8 @@ export interface DCContext {
 
   // 数据库管理器
   dbManager?: DBManager;
+  // 当前会话的数据库，存储到期后清空，避免沿用其他账号的数据库。
+  dbThreadId: string;
 
   // 身份相关
   publicKey: Ed25519PubKey | undefined;

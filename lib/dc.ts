@@ -314,7 +314,9 @@ export class DC implements DCContext {
 
   async Bc_GetStoragePrices(): Promise<unknown[]> {
     const chainApi = this.getChainApi();
-    const storagePackages = await (chainApi.query as any).dcNode.storagePackages();
+    const storagePackages = await (
+      chainApi.query as any
+    ).dcNode.storagePackages();
     const raw = storagePackages.toJSON();
 
     if (!Array.isArray(raw)) {
@@ -322,14 +324,18 @@ export class DC implements DCContext {
     }
     // 链上返回数组 [packageId, spaceSizeBytes, price, duration, extra]，转为对象
     return raw.map((item: any) => {
-      if (Array.isArray(item)) {
-        return {
-          packageId: Number(item[0] ?? 0),
-          spaceSize: Number(item[1] ?? 0),
-          price:     String(item[2] ?? "0"),
-        };
-      }
-      return item;
+      const storagePackage = Array.isArray(item)
+        ? {
+            packageId: Number(item[0] ?? 0),
+            spaceSize: Number(item[1] ?? 0),
+            price: item[2] ?? "0",
+          }
+        : item;
+      return {
+        ...storagePackage,
+        // u128 的 JSON 值可能是十六进制，保留精度并统一返回十进制字符串。
+        price: BigInt(String(storagePackage.price ?? "0")).toString(10),
+      };
     });
   }
 
@@ -356,9 +362,9 @@ export class DC implements DCContext {
 
     const chainApi = this.getChainApi();
     const accountHash = await sha256(new TextEncoder().encode(nftAccount));
-    const targetAccount = await (chainApi.query as any).dcNode.nftToWalletAccount(
-      `0x${uint8ArrayToHex(accountHash)}`,
-    );
+    const targetAccount = await (
+      chainApi.query as any
+    ).dcNode.nftToWalletAccount(`0x${uint8ArrayToHex(accountHash)}`);
     const resolvedAccount = targetAccount.isSome
       ? targetAccount.unwrap()
       : targetAccount;
@@ -401,11 +407,13 @@ export class DC implements DCContext {
     );
   }
 
-  async Bc_GetVirAccountInfo(virAccount: string): Promise<Record<string, unknown>> {
+  async Bc_GetVirAccountInfo(
+    virAccount: string,
+  ): Promise<Record<string, unknown>> {
     const raw = Ed25519PubKey.unmarshalString(virAccount).raw;
-    const value = await (this.getChainApi().query as any).dcNode.virtualAccounts(
-      `0x${uint8ArrayToHex(raw)}`,
-    );
+    const value = await (
+      this.getChainApi().query as any
+    ).dcNode.virtualAccounts(`0x${uint8ArrayToHex(raw)}`);
     const info = value?.toJSON?.();
     if (info === null || info === undefined) {
       throw new Error("虚拟账号不存在");
@@ -582,7 +590,10 @@ export class DC implements DCContext {
             throw new Error("虚拟账号不属于当前登录账号");
           }
         } catch (error) {
-          if (error instanceof Error && error.message === "虚拟账号不属于当前登录账号") {
+          if (
+            error instanceof Error &&
+            error.message === "虚拟账号不属于当前登录账号"
+          ) {
             throw error;
           }
           if (error instanceof Error && error.message === "虚拟账号不存在") {
@@ -594,15 +605,19 @@ export class DC implements DCContext {
       }
 
       stage = "chain-confirmation";
-      await this.waitUntil(deadline, async () => {
-        try {
-          const info = await this.Bc_GetVirAccountInfo(virAccount);
-          const owner = info.dcOwnerAccount ?? info.dc_owner_account;
-          return this.accountIdHex(owner) === ownerHex;
-        } catch {
-          return false;
-        }
-      }, "等待虚拟账号绑定超时");
+      await this.waitUntil(
+        deadline,
+        async () => {
+          try {
+            const info = await this.Bc_GetVirAccountInfo(virAccount);
+            const owner = info.dcOwnerAccount ?? info.dc_owner_account;
+            return this.accountIdHex(owner) === ownerHex;
+          } catch {
+            return false;
+          }
+        },
+        "等待虚拟账号绑定超时",
+      );
 
       let storageIdentityBound = false;
       try {
@@ -625,20 +640,26 @@ export class DC implements DCContext {
           virAccount,
         );
         if (bindStatus !== 0 && bindStatus !== 1 && bindStatus !== 2) {
-          throw bindError || new Error(`绑定虚拟账号存储身份失败: ${bindStatus}`);
+          throw (
+            bindError || new Error(`绑定虚拟账号存储身份失败: ${bindStatus}`)
+          );
         }
 
         stage = "storage-identity-confirmation";
-        await this.waitUntil(deadline, async () => {
-          try {
-            const userInfo = await this.dcChain.getUserInfoWithAccount(
-              this.virtualAccountId(virAccount),
-            );
-            return Boolean(userInfo.encNftAccount);
-          } catch {
-            return false;
-          }
-        }, "等待虚拟账号存储身份绑定超时");
+        await this.waitUntil(
+          deadline,
+          async () => {
+            try {
+              const userInfo = await this.dcChain.getUserInfoWithAccount(
+                this.virtualAccountId(virAccount),
+              );
+              return Boolean(userInfo.encNftAccount);
+            } catch {
+              return false;
+            }
+          },
+          "等待虚拟账号存储身份绑定超时",
+        );
       }
 
       stage = "offchain-space";
@@ -652,9 +673,8 @@ export class DC implements DCContext {
       } catch {
         // Let AddUserOffChainSpace return the authoritative storage-node error.
       }
-      const [spaceAdded, spaceError] = await comment.addUserOffChainSpace(
-        virAccount,
-      );
+      const [spaceAdded, spaceError] =
+        await comment.addUserOffChainSpace(virAccount);
       if (spaceError || !spaceAdded) {
         throw spaceError || new Error("初始化虚拟账号存储空间失败");
       }
@@ -739,8 +759,11 @@ export class DC implements DCContext {
       this.ethAddress = signerAddress;
       return signerAddress;
     }
-    const [walletAddress, walletError] = await this.auth?.getEvmAccountFromWallet()
-      ?? [null, new Error("钱包认证模块不可用")];
+    const [walletAddress, walletError] =
+      (await this.auth?.getEvmAccountFromWallet()) ?? [
+        null,
+        new Error("钱包认证模块不可用"),
+      ];
     if (walletError || !walletAddress) {
       throw walletError || new Error("请重新登录后使用主账户支付存储套餐");
     }
@@ -748,7 +771,7 @@ export class DC implements DCContext {
   }
 
   private getStorageOwnerAddress(): string {
-    const publicKey = this.publicKey?.raw;
+    const publicKey = this.parentPublicKey?.raw;
     if (!publicKey || publicKey.length !== 32) {
       throw new Error("请重新登录后使用当前账户兑换存储套餐");
     }
@@ -763,7 +786,11 @@ export class DC implements DCContext {
   private async getStoragePackage(
     packageId: number,
   ): Promise<{ price: string }> {
-    if (!Number.isInteger(packageId) || packageId < 0 || packageId > 0xffffffff) {
+    if (
+      !Number.isInteger(packageId) ||
+      packageId < 0 ||
+      packageId > 0xffffffff
+    ) {
       throw new Error("存储套餐 ID 无效");
     }
 
@@ -817,7 +844,9 @@ export class DC implements DCContext {
       const compactNonce = this.encodeCompact(nonce);
       const compactTip = new Uint8Array([0]);
       const specVersion = this.encodeU32(runtimeVersion.specVersion.toNumber());
-      const transactionVersion = this.encodeU32(runtimeVersion.transactionVersion.toNumber());
+      const transactionVersion = this.encodeU32(
+        runtimeVersion.transactionVersion.toNumber(),
+      );
       const genesis = genesisHash.toU8a();
       const payload = this.concatBytes(
         method,
@@ -830,13 +859,16 @@ export class DC implements DCContext {
         genesis,
       );
       const payloadHash = hashEthExtrinsicPayload(payload);
-      const [walletSignature, signingError] = await this.auth?.signRawDigestWithWallet(
-        `0x${bytesToHex(payloadHash)}`,
-      ) ?? [null, new Error("钱包认证模块不可用")];
+      const [walletSignature, signingError] =
+        (await this.auth?.signRawDigestWithWallet(
+          `0x${bytesToHex(payloadHash)}`,
+        )) ?? [null, new Error("钱包认证模块不可用")];
       if (signingError || !walletSignature?.signature) {
         throw signingError || new Error("交易签名失败");
       }
-      const signature = hexToBytes(walletSignature.signature.replace(/^0x/, ""));
+      const signature = hexToBytes(
+        walletSignature.signature.replace(/^0x/, ""),
+      );
       if (signature.length !== 65) {
         throw new Error("钱包返回的 ECDSA 签名长度无效");
       }
@@ -851,9 +883,15 @@ export class DC implements DCContext {
         method,
       );
       const extrinsic = `0x${bytesToHex(this.concatBytes(this.encodeCompact(BigInt(body.length)), body))}`;
-      const rpcProvider = (chainApi as unknown as {
-        _rpcCore: { provider: { send: (method: string, params: unknown[]) => Promise<unknown> } };
-      })._rpcCore.provider;
+      const rpcProvider = (
+        chainApi as unknown as {
+          _rpcCore: {
+            provider: {
+              send: (method: string, params: unknown[]) => Promise<unknown>;
+            };
+          };
+        }
+      )._rpcCore.provider;
       await rpcProvider.send("author_submitExtrinsic", [extrinsic]);
     } catch (error) {
       if (signerAddress && nonce !== undefined) {
@@ -879,7 +917,8 @@ export class DC implements DCContext {
     try {
       let pendingNonce: bigint;
       try {
-        const nextIndex = await chainApi.rpc.system.accountNextIndex(signerAddress);
+        const nextIndex =
+          await chainApi.rpc.system.accountNextIndex(signerAddress);
         pendingNonce = BigInt(nextIndex.toString());
       } catch {
         const accountInfo = await chainApi.query.system.account(signerAddress);
@@ -906,7 +945,10 @@ export class DC implements DCContext {
     }
   }
 
-  private invalidateStoragePurchaseNonce(signerAddress: string, nonce: bigint): void {
+  private invalidateStoragePurchaseNonce(
+    signerAddress: string,
+    nonce: bigint,
+  ): void {
     const normalizedSigner = signerAddress.toLowerCase();
     if (
       this.storagePurchaseNonce?.signer === normalizedSigner &&
@@ -925,7 +967,12 @@ export class DC implements DCContext {
     }
     if (value < 1n << 30n) {
       const encoded = Number((value << 2n) | 2n);
-      return new Uint8Array([encoded & 0xff, (encoded >> 8) & 0xff, (encoded >> 16) & 0xff, encoded >> 24]);
+      return new Uint8Array([
+        encoded & 0xff,
+        (encoded >> 8) & 0xff,
+        (encoded >> 16) & 0xff,
+        encoded >> 24,
+      ]);
     }
     const bytes: number[] = [];
     let current = value;
@@ -933,7 +980,8 @@ export class DC implements DCContext {
       bytes.push(Number(current & 0xffn));
       current >>= 8n;
     }
-    if (bytes.length < 4 || bytes.length > 67) throw new Error("紧凑整数超出编码范围");
+    if (bytes.length < 4 || bytes.length > 67)
+      throw new Error("紧凑整数超出编码范围");
     return new Uint8Array([((bytes.length - 4) << 2) | 3, ...bytes]);
   }
 
@@ -944,7 +992,9 @@ export class DC implements DCContext {
   }
 
   private concatBytes(...parts: Uint8Array[]): Uint8Array {
-    const result = new Uint8Array(parts.reduce((length, part) => length + part.length, 0));
+    const result = new Uint8Array(
+      parts.reduce((length, part) => length + part.length, 0),
+    );
     let offset = 0;
     for (const part of parts) {
       result.set(part, offset);
@@ -995,7 +1045,7 @@ export class DC implements DCContext {
             const sk = threadDBInfos[2] || "";
             const fid = threadDBInfos[3] || ""; //预加载记录文件ID
             const preCount = threadDBInfos[4] || 0; //预加载记录条数//todo 回复
-           // const preCount =  0; //预加载记录条数 //todo remove
+            // const preCount =  0; //预加载记录条数 //todo remove
 
             //判断本地是否存在数据库
             if (!this.db) {
@@ -1039,18 +1089,42 @@ export class DC implements DCContext {
                   return;
                 }
                 try {
-                  const [counts, countErr] = await this.db!.getDBRecordsCount(threadid);
+                  const [counts, countErr] =
+                    await this.db!.getDBRecordsCount(threadid);
                   if (!countErr && counts >= Number(preCount) + 1000) {
-                    const [threadInfo, fileBytes, exportErr] = await this.db!.exportDBToFile(threadid, "db-export.txt", rk, false);
+                    const [threadInfo, fileBytes, exportErr] =
+                      await this.db!.exportDBToFile(
+                        threadid,
+                        "db-export.txt",
+                        rk,
+                        false,
+                      );
                     if (!exportErr && fileBytes) {
-                      const file = new File([fileBytes as any], "db-export.txt", { type: "text/plain" });
+                      const file = new File(
+                        [fileBytes as any],
+                        "db-export.txt",
+                        { type: "text/plain" },
+                      );
                       const fileMod = this.file;
                       if (fileMod) {
-                        const [fileId, addErr] = await fileMod.addFile(file, "", () => {});
+                        const [fileId, addErr] = await fileMod.addFile(
+                          file,
+                          "",
+                          () => {},
+                        );
                         if (!addErr && fileId) {
                           const remark = `${fileId}|${counts}`;
-                          await this.setUserDefaultDB(this, threadid, rk, sk, remark);
-                          logger.info("用户数据库已成功导出并更新至 DC, 最新文件ID: " + fileId);
+                          await this.setUserDefaultDB(
+                            this,
+                            threadid,
+                            rk,
+                            sk,
+                            remark,
+                          );
+                          logger.info(
+                            "用户数据库已成功导出并更新至 DC, 最新文件ID: " +
+                              fileId,
+                          );
                         }
                       }
                     }
@@ -1339,32 +1413,57 @@ export class DC implements DCContext {
       }
 
       // 1. 清除所有的 Storage 缓存（已兼容多端）
-      const globalObj = typeof globalThis !== "undefined" ? globalThis : (typeof window !== "undefined" ? window : global) as any;
-      
+      const globalObj =
+        typeof globalThis !== "undefined"
+          ? globalThis
+          : ((typeof window !== "undefined" ? window : global) as any);
+
       if (typeof window !== "undefined") {
-        if (window.localStorage && typeof window.localStorage.clear === "function") {
-          try { window.localStorage.clear(); } catch (e) {}
+        if (
+          window.localStorage &&
+          typeof window.localStorage.clear === "function"
+        ) {
+          try {
+            window.localStorage.clear();
+          } catch (e) {}
         }
-        if (window.sessionStorage && typeof window.sessionStorage.clear === "function") {
-          try { window.sessionStorage.clear(); } catch (e) {}
+        if (
+          window.sessionStorage &&
+          typeof window.sessionStorage.clear === "function"
+        ) {
+          try {
+            window.sessionStorage.clear();
+          } catch (e) {}
         }
       }
-      
+
       // 兼容环境：微信小程序 / Taro 等
-      if (globalObj && globalObj.wx && typeof globalObj.wx.clearStorageSync === "function") {
-        try { globalObj.wx.clearStorageSync(); } catch (e) {}
+      if (
+        globalObj &&
+        globalObj.wx &&
+        typeof globalObj.wx.clearStorageSync === "function"
+      ) {
+        try {
+          globalObj.wx.clearStorageSync();
+        } catch (e) {}
       }
       // 兼容环境：UniApp 等
-      if (globalObj && globalObj.uni && typeof globalObj.uni.clearStorageSync === "function") {
-        try { globalObj.uni.clearStorageSync(); } catch (e) {}
+      if (
+        globalObj &&
+        globalObj.uni &&
+        typeof globalObj.uni.clearStorageSync === "function"
+      ) {
+        try {
+          globalObj.uni.clearStorageSync();
+        } catch (e) {}
       }
-      
+
       // 2. 清除所有的 IndexedDB (将原生回调事件包装成 Promise 实现优雅的串行等待)
       if (typeof window !== "undefined" && window.indexedDB) {
         if (typeof window.indexedDB.databases === "function") {
           try {
             const dbs = await window.indexedDB.databases();
-            const deletePromises = dbs.map(db => {
+            const deletePromises = dbs.map((db) => {
               return new Promise<void>((resolve) => {
                 if (!db.name) {
                   resolve();
@@ -1378,7 +1477,9 @@ export class DC implements DCContext {
                     resolve();
                   };
                   req.onblocked = () => {
-                    logger.warn(`请注意：有其他标签页或连接正在占用数据库: ${db.name}`);
+                    logger.warn(
+                      `请注意：有其他标签页或连接正在占用数据库: ${db.name}`,
+                    );
                     resolve();
                   };
                 } catch (e) {
@@ -1392,7 +1493,9 @@ export class DC implements DCContext {
             logger.warn("获取或清除 IndexedDB 列表时发生全局异常:", listErr);
           }
         } else {
-          logger.warn("当前浏览器不支持获取所有 IndexedDB 列表 (indexedDB.databases API)，无法一键清空");
+          logger.warn(
+            "当前浏览器不支持获取所有 IndexedDB 列表 (indexedDB.databases API)，无法一键清空",
+          );
         }
       }
 
@@ -1400,7 +1503,9 @@ export class DC implements DCContext {
       if (typeof window !== "undefined" && window.caches) {
         try {
           const cacheKeys = await window.caches.keys();
-          const cacheDeletePromises = cacheKeys.map(key => window.caches.delete(key));
+          const cacheDeletePromises = cacheKeys.map((key) =>
+            window.caches.delete(key),
+          );
           await Promise.allSettled(cacheDeletePromises);
         } catch (e) {
           logger.warn("清空 Service Worker Cache API 时遇到异常:", e);
@@ -1410,7 +1515,8 @@ export class DC implements DCContext {
       // 4. 清除并注销挂载的 ServiceWorker 拦截器 (避免旧版 SW 在后台驻留继续污染)
       if (typeof navigator !== "undefined" && navigator.serviceWorker) {
         try {
-          const registrations = await navigator.serviceWorker.getRegistrations();
+          const registrations =
+            await navigator.serviceWorker.getRegistrations();
           for (const registration of registrations) {
             await registration.unregister();
           }
@@ -1426,7 +1532,10 @@ export class DC implements DCContext {
           document.cookie.split(";").forEach((c) => {
             document.cookie = c
               .replace(/^ +/, "")
-              .replace(/=.*/, "=;expires=" + new Date().toUTCString() + ";path=/");
+              .replace(
+                /=.*/,
+                "=;expires=" + new Date().toUTCString() + ";path=/",
+              );
           });
           logger.info("已清理浏览器 Cookie");
         } catch (e) {
@@ -1443,19 +1552,39 @@ export class DC implements DCContext {
       this.userInfo = null;
       this.accountInfo = {} as AccountInfo;
       this.privateKey = null;
-      
-      logger.info("浏览器本地所有的环境数据 (Storage/IndexedDB/Caches/SW/Cookie/内存) 已被拔除清空，即将刷新页面重置系统状态...");
+
+      logger.info(
+        "浏览器本地所有的环境数据 (Storage/IndexedDB/Caches/SW/Cookie/内存) 已被拔除清空，即将刷新页面重置系统状态...",
+      );
 
       // 7. 立即刷新页面 / 重开小程序栈，让应用强制回到未登录的初始状态
       setTimeout(() => {
-        if (typeof window !== "undefined" && window.location && typeof window.location.reload === "function") {
-          try { window.location.reload(); } catch (e) {}
+        if (
+          typeof window !== "undefined" &&
+          window.location &&
+          typeof window.location.reload === "function"
+        ) {
+          try {
+            window.location.reload();
+          } catch (e) {}
         } else {
           // 小程序场景：清理完缓存后抛出一个强提示或让小程序回到主注册页，通常首页路径为 '/pages/index/index' 或 '/'
-          if (globalObj && globalObj.wx && typeof globalObj.wx.reLaunch === "function") {
-            try { globalObj.wx.reLaunch({ url: '/pages/index/index' }); } catch (e) {} // 微信小程序通用兜底策略
-          } else if (globalObj && globalObj.uni && typeof globalObj.uni.reLaunch === "function") {
-            try { globalObj.uni.reLaunch({ url: '/pages/index/index' }); } catch (e) {} // UniApp 通用兜底策略
+          if (
+            globalObj &&
+            globalObj.wx &&
+            typeof globalObj.wx.reLaunch === "function"
+          ) {
+            try {
+              globalObj.wx.reLaunch({ url: "/pages/index/index" });
+            } catch (e) {} // 微信小程序通用兜底策略
+          } else if (
+            globalObj &&
+            globalObj.uni &&
+            typeof globalObj.uni.reLaunch === "function"
+          ) {
+            try {
+              globalObj.uni.reLaunch({ url: "/pages/index/index" });
+            } catch (e) {} // UniApp 通用兜底策略
           }
         }
       }, 500); // 给予 500ms 的缓冲期让日志能够正常打印出来

@@ -522,7 +522,7 @@ export class AccountManager {
       active();
       const parentAccount = `0x${parent.publicKey.toString()}`.toLowerCase();
       const applicationAccount = `0x${application.publicKey.toString()}`;
-      const isRegistered = async (): Promise<boolean> => {
+      const isRegistered = async (checkParent: boolean = true): Promise<boolean> => {
         active();
         let user: User | null;
         try {
@@ -534,12 +534,13 @@ export class AccountManager {
         }
         active();
         if (!user) return false;
-        if (user.parentAccount?.toLowerCase() !== parentAccount) {
+        if (checkParent && user.parentAccount?.toLowerCase() !== parentAccount) {
           throw new AccountError("Application account belongs to another parent");
         }
         return true;
       };
-      if (await isRegistered()) return [application.string(), null];
+      // 与历史版本一致：已有应用账号直接返回，不重复创建或校验父账号。
+      if (await isRegistered(false)) return [application.string(), null];
       const height = await read(chain.getBlockHeight());
       active();
       if (height === undefined) throw new AccountError("Failed to get blockchain height");
