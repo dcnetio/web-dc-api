@@ -149,7 +149,7 @@ export class AccountClient {
     return true;
   }
 
-  async addSubPubkey(req: any): Promise<boolean> {
+  async addSubPubkey(req: any, signal?: AbortSignal): Promise<boolean> {
     if (this.client.p2pNode == null) {
       throw new Error("p2pNode is null");
     }
@@ -169,7 +169,9 @@ export class AccountClient {
     const responseData = await grpcClient.unaryCall(
       "/dcnet.pb.Service/AddSubPubkey",
       messageBytes,
-      30000
+      30000,
+      signal,
+      { waitForTrailers: true },
     );
     const decoded = dcnet.pb.AddSubPubkeyReply.decode(responseData);
     return true;

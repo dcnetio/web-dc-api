@@ -10,6 +10,7 @@ import { DCContext } from "../../../lib/interfaces/DCContext";
 import type {
   Account,
   AccountInfo,
+  WalletLoginOptions,
   EIP712SignReqMessage,
   RawDigestSignReqMessage,
   SendMessage,
@@ -41,14 +42,18 @@ export class WalletManager {
   private iframeLoaded = false;
   private walletIframeLoadPromise: Promise<boolean> | null = null;
   private openConnectPromise: Promise<Account> | null = null;
+  private openConnectOptions: Required<WalletLoginOptions> | null = null;
   private messageListener: ((event: MessageEvent) => void) | null = null;
   constructor(context: DCContext) {
     this.context = context;
   }
 
-  private getWalletPageUrl(): string {
+  private getWalletPageUrl(options: WalletLoginOptions = {}): string {
     const pageUrl = new URL(`${walletUrl.replace(/\/$/, "")}/home`);
     pageUrl.searchParams.set("origin", appOrigin);
+    pageUrl.searchParams.set("appId", this.context.appInfo.appId);
+    pageUrl.searchParams.set("loginMethod", options.loginMethod || "wechat");
+    pageUrl.searchParams.set("needQuickPassword", String(options.needQuickPassword !== false));
 
     const theme =
       typeof globalThis !== "undefined"
@@ -441,7 +446,7 @@ export class WalletManager {
    * 初始化 iframe 通道并打开钱包页面（connect / signMessage / signEIP712Message 共用）
    * @returns null 表示成功，否则返回错误
    */
-  private async openWalletForChannel(): Promise<WalletError | null> {
+  private async openWalletForChannel(options: WalletLoginOptions = {}): Promise<WalletError | null> {
     try {
       await this.initCommChannel();
     } catch (error) {
@@ -451,14 +456,14 @@ export class WalletManager {
     }
 
     if (isIframeOpen()) {
-      const ok = await this.openWalletIframe();
+      const ok = await this.openWalletIframe(this.getWalletPageUrl(options));
       if (!ok) {
         this.channelPort2 = null;
         return new WalletError("openWalletIframe error");
       }
     } else {
       this.walletWindow = window.open(
-        this.getWalletPageUrl(),
+        this.getWalletPageUrl(options),
         walletWindowName,
       );
       if (!this.walletWindow) {
@@ -473,27 +478,39 @@ export class WalletManager {
 
   async openConnect(
     accountInfo: AccountInfo = {} as AccountInfo,
+    options: WalletLoginOptions = {},
   ): Promise<Account> {
+    const requestOptions: Required<WalletLoginOptions> = {
+      needQuickPassword: options.needQuickPassword !== false,
+      loginMethod: options.loginMethod === "phone" || options.loginMethod === "password" ? options.loginMethod : "wechat",
+    };
     if (this.openConnectPromise) {
+      if (this.openConnectOptions?.needQuickPassword !== requestOptions.needQuickPassword ||
+          this.openConnectOptions?.loginMethod !== requestOptions.loginMethod) {
+        throw new WalletError("已有登录请求正在进行，请等待完成后使用其他登录选项");
+      }
       return this.openConnectPromise;
     }
 
-    const connectPromise = this.openConnectInternal(accountInfo);
+    this.openConnectOptions = requestOptions;
+    const connectPromise = this.openConnectInternal(accountInfo, requestOptions);
     this.openConnectPromise = connectPromise;
     try {
       return await connectPromise;
     } finally {
       if (this.openConnectPromise === connectPromise) {
         this.openConnectPromise = null;
+        this.openConnectOptions = null;
       }
     }
   }
 
   private async openConnectInternal(
     accountInfo: AccountInfo = {} as AccountInfo,
+    options: WalletLoginOptions = {},
   ): Promise<Account> {
     return new Promise(async (resolve, reject) => {
-      const err = await this.openWalletForChannel();
+      const err = await this.openWalletForChannel(options);
       if (err) {
         reject(err);
         return;
@@ -507,6 +524,8 @@ export class WalletManager {
           shouldReturnUserInfo: shouldReturnUserInfo || false,
           attach: "",
           themeColor: this.context.appInfo.themeColor,
+          needQuickPassword: options.needQuickPassword !== false,
+          loginMethod: options.loginMethod || "wechat",
         },
       };
       this.sendMessageToIframe(message, walletConnectTimeout)
@@ -599,7 +618,10 @@ export class WalletManager {
   }
 
   // 获取用户登录过的
-  async getLoginInfo(): Promise<Account> {
+  async getLoginInfo(options: WalletLoginOptions = {}): Promise<Account> {
+    if (options.needQuickPassword === false) {
+      throw new WalletError("此应用需要重新登录");
+    }
     return new Promise(async (resolve, reject) => {
       try {
         await this.initCommChannel();
@@ -609,6 +631,7 @@ export class WalletManager {
       }
       const message = {
         type: "getLoginInfo",
+        data: { needQuickPassword: options.needQuickPassword !== false },
       };
       this.sendMessageToIframe(message, 10000)
         .then((response) => {
@@ -990,6 +1013,10 @@ export class WalletManager {
         if (event.origin !== walletOrigin) {
           console.log("来源不匹配", event.origin, walletOrigin);
           return;
+        }
+        // 微信回跳会销毁旧 MessagePort，重新建立到中转页的通道。
+        if (!this.channelPort2 && this.openConnectPromise) {
+          await this.initCommChannel();
         }
         // 钱包打开成功
         if (this.channelPort2) {

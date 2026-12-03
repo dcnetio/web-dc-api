@@ -392,7 +392,7 @@ export class CommentManager {
         return [null, Errors.ErrNoDcPeerConnected];
       }
       if (!this.context.AccountBackupDc?.nodeAddr) {
-        return [null, Errors.ErrNoDcPeerConnected];
+        return [null, Errors.ErrNodeAddrIsNull];
       }
       const commentClient = new CommentClient(
         this.context.AccountBackupDc.client,
@@ -402,7 +402,7 @@ export class CommentManager {
       const res = await commentClient.getUserOffChainUsedInfo(vaccount);
       return [res, null];
     } catch (err) {
-      return [null, err as Error];
+      return [null, err instanceof Error ? err : new Error(String(err))];
     }
   }
 

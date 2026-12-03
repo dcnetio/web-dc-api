@@ -287,9 +287,12 @@ export class DcUtil {
     { forceReconnect: boolean; promise: Promise<Multiaddr> }
   >();
 
-  constructor(dcChain: ChainUtil) {
+  private readonly nodeNamespace: string;
+
+  constructor(dcChain: ChainUtil, nodeNamespace: string = '') {
     this.dcChain = dcChain;
     this.connectLength = 5;
+    this.nodeNamespace = nodeNamespace ? '-' + encodeURIComponent(nodeNamespace) : '';
   }
 
   private notifyTransportWaiters(): void {
@@ -1030,19 +1033,19 @@ export class DcUtil {
   };
 
   _createHeliaNode = async (): Promise<Helia<Libp2p>> => {
-    const datastore = new IDBDatastore("helia-meta");
+    const datastore = new IDBDatastore("helia-meta" + this.nodeNamespace);
     await datastore.open();
-    const blockstore = new IDBBlockstore("helia-blocks");
+    const blockstore = new IDBBlockstore("helia-blocks" + this.nodeNamespace);
     await blockstore.open();
 
     // const memoryDatastore = new MemoryDatastore();
     // 创建或导入私钥
     let keyPair = (await loadKeyPair(
-      "ed25519_privateKey",
+      "ed25519_privateKey" + this.nodeNamespace,
     )) as Ed25519PrivateKey;
     if (!keyPair) {
       keyPair = await keys.generateKeyPair("Ed25519");
-      await saveKeyPair("ed25519_privateKey", keyPair);
+      await saveKeyPair("ed25519_privateKey" + this.nodeNamespace, keyPair);
     }
     // libp2p is the networking layer that underpins Helia
     const libp2p = await createLibp2p({

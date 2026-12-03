@@ -110,8 +110,9 @@ export class CommentClient {
       );
       const decoded = dcnet.pb.GetUserOffChainUsedInfoReply.decode(reply);
       return decoded;
-    } catch (error: any) {
-      if (error.message.indexOf(Errors.INVALID_TOKEN.message) != -1) {
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (message.includes(Errors.INVALID_TOKEN.message)) {
         // try to get token
         const token = await this.client.GetToken(
           this.context.appInfo.appId || "",

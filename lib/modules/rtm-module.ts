@@ -2,6 +2,8 @@ import { DCModule, CoreModuleName } from '../common/module-system';
 import { DCContext } from '../interfaces/DCContext';
 import { IRTMAuthInfo, IRTMOperations, IRTMStandardMessage, RTMEventName, RTMEventPayloadMap, RTMGenericEventCallback, IRTMMessageReceivedPayload } from '../interfaces/rtm-interface';
 import { AliyunRTMOperations } from '../implements/rtm/aliyun-rtm';
+import { sendRTMOfflineFallback } from './rtm-offline';
+import { rtmAckId } from './rtm-ack';
 import { Encryption } from '../util/curve25519Encryption';
 import { Ed25519PubKey } from "../common/dc-key/ed25519";
 import { toString as uint8ArrayToString } from "uint8arrays/to-string";
@@ -191,8 +193,7 @@ export class RTMModule implements DCModule, IRTMOperations {
     const incomingSessionId = data.topic || data.sessionId;
     if (uid && uid !== this.authInfo?.userId && (!data.broadcast || incomingSessionId === this.authInfo?.userId)) {
       try {
-        const msgBytes = new TextEncoder().encode(messageStr);
-        const hashId = Array.from(msgBytes.slice(0, 16)).map(b => b.toString(16).padStart(2, '0')).join('');
+        const hashId = rtmAckId(messageStr);
         const ackStr = `__DC_ACK__:${hashId}`;
 
         const sessionId = incomingSessionId || this.authInfo?.userId;
@@ -342,7 +343,7 @@ export class RTMModule implements DCModule, IRTMOperations {
     let waitAckHash: string | undefined;
     if (waitAckStr === undefined || waitAckStr === true) {
         const payloadBytes = typeof payload === 'string' ? new TextEncoder().encode(payload) : payload;
-        waitAckHash = Array.from(payloadBytes.slice(0, 16)).map(b => b.toString(16).padStart(2, '0')).join('');
+        waitAckHash = rtmAckId(payloadBytes);
     } else if (typeof waitAckStr === 'string' && waitAckStr !== "") {
         waitAckHash = waitAckStr;
     }
@@ -428,7 +429,7 @@ export class RTMModule implements DCModule, IRTMOperations {
         return res ? 'success' : 'failed';
     }
 
-    const msgHash = Array.from(encodedMsg.slice(0, 16)).map(b => b.toString(16).padStart(2, '0')).join('');
+    const msgHash = rtmAckId(encodedMsg);
     const ackKey = `${userId}_${msgHash}`;
 
     return new Promise<'success' | 'offline' | 'failed'>(async (resolve, reject) => {
@@ -454,8 +455,7 @@ export class RTMModule implements DCModule, IRTMOperations {
               const dc = this.context as any;
               if (dc && dc.message) {
                 try {
-                  await dc.message.sendMsgToUserBox(userId, message);
-                  resolve('offline');
+                  resolve(await sendRTMOfflineFallback(dc.message, userId, message));
                 } catch(err2: any) {
                   console.error("Fallback offline message box failed: " + err2.message);
                   resolve('failed');

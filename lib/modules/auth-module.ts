@@ -21,6 +21,7 @@ import { WalletManager } from "../implements/wallet/manager";
 import {
   Account,
   AccountInfo,
+  WalletLoginOptions,
   DCConnectInfo,
   EIP712SignReqMessage,
   NFTBindStatus,
@@ -34,6 +35,7 @@ import { CommentManager } from "../implements/comment/manager";
 import { ChainError, Errors as ChainErrors } from "../common/chain";
 import { KeyManager } from "../common/dc-key/keyManager";
 import { getData, store_account, updateData } from "../indexDB/db";
+import { assertStorageLoginAllowed, getStorageSubscriptionStatus } from "../common/storage-subscription";
 
 const logger = createLogger("AuthModule");
 
@@ -89,6 +91,7 @@ export class AuthModule implements DCModule, IAuthOperations {
    */
   async accountLoginWithWalletCall(
     accountInfo: AccountInfo = {} as AccountInfo,
+    options: WalletLoginOptions = {},
   ): Promise<Account> {
     try {
       this.assertInitialized();
@@ -96,7 +99,10 @@ export class AuthModule implements DCModule, IAuthOperations {
       if (!this.context.connectedDc?.client) {
         throw new Error("dcClient is null");
       }
-      const data = await this.walletManager.openConnect(accountInfo);
+      const data = await this.walletManager.openConnect(accountInfo, options);
+      const publicKey = new Ed25519PubKey(data.appAccount);
+      const storageStatus = await this.checkStorageLogin(publicKey.toString());
+      if (storageStatus === "grace") this.context.dbThreadId = "";
       // 登录成功，清空临时私钥
       this.context.privateKey = null;
       // 如果有返回则保存到context中
@@ -104,46 +110,49 @@ export class AuthModule implements DCModule, IAuthOperations {
         this.context.accountInfo = data.accountInfo;
       }
 
-      const publicKey = new Ed25519PubKey(data.appAccount);
       this.context.publicKey = publicKey;
       data.account = publicKey.string();
       this.context.ethAddress = data.ethAccount;
       // 获取用户token
       await this.getUserToken(publicKey.string());
       // 登录后检查用户空间
-      await this.checkSpaceAfterLogin(publicKey.toString());
+      if (storageStatus === "active") await this.checkSpaceAfterLoginSafely(publicKey.toString());
 
       // 定时维系token
       this.startDcPeerTokenKeepValidTask();
+      if (storageStatus === "grace") void this.renewStoragePlan();
       return data;
     } catch (error) {
       throw error;
     }
   }
 
-  async getLoginInfo(): Promise<[Account | null, Error | null]> {
+  async getLoginInfo(options: WalletLoginOptions = {}): Promise<[Account | null, Error | null]> {
     try {
       this.assertInitialized();
 
       if (!this.context.connectedDc?.client) {
         throw new Error("dcClient is null");
       }
-      const account: Account = await this.walletManager.getLoginInfo(); // getLoginInfo 返回登录信息{nftAccount, appAccount, ethAccount}
+      const account: Account = await this.walletManager.getLoginInfo(options); // getLoginInfo 返回登录信息{nftAccount, appAccount, ethAccount}
+      const publicKey = new Ed25519PubKey(account.appAccount);
+      const storageStatus = await this.checkStorageLogin(publicKey.toString());
+      if (storageStatus === "grace") this.context.dbThreadId = "";
       // 登录成功，清空临时私钥
       this.context.privateKey = null;
 
-      const publicKey = new Ed25519PubKey(account.appAccount);
       this.context.publicKey = publicKey;
       account.account = publicKey.string();
       this.context.ethAddress = account.ethAccount;
       // 获取用户token
       await this.getUserToken(publicKey.string());
       // 登录后检查用户空间
-      await this.checkSpaceAfterLogin(publicKey.toString());
+      if (storageStatus === "active") await this.checkSpaceAfterLoginSafely(publicKey.toString());
 
       // 定时维系token
       this.startDcPeerTokenKeepValidTask();
       this.context.userInfo = account;
+      if (storageStatus === "grace") void this.renewStoragePlan();
       return [account, null];
     } catch (error) {
       return [null, error instanceof Error ? error : new Error(String(error))];
@@ -190,6 +199,25 @@ export class AuthModule implements DCModule, IAuthOperations {
           return signCallback ? signCallback(payload) : this.signWith(payload);
         },
       );
+    }
+  }
+
+  private async checkStorageLogin(publicKeyHex: string) {
+    // This check must stay outside best-effort resource maintenance: a failed
+    // chain query must not bypass the data-retention deadline.
+    const user = await this.context.dcChain.getUserInfoWithAccount(`0x${publicKeyHex}`);
+    const height = await this.context.dcChain.getBlockHeight();
+    const status = getStorageSubscriptionStatus(user.expireNumber, height);
+    assertStorageLoginAllowed(status);
+    return status;
+  }
+
+  private async checkSpaceAfterLoginSafely(publicKeyHex: string): Promise<void> {
+    // 资源维护失败不影响身份验证结果，用户仍需进入钱包续费。
+    try {
+      await this.checkSpaceAfterLogin(publicKeyHex);
+    } catch (error) {
+      logger.warn("登录后链下资源检查或补充失败:", error);
     }
   }
 
@@ -247,19 +275,20 @@ export class AuthModule implements DCModule, IAuthOperations {
    * 账户登录(钱包登录)不抛出异常
    * @returns [账户信息, 错误信息]
    */
-  async accountLoginWithWallet(): Promise<[Account | null, Error | null]> {
+  async accountLoginWithWallet(options: WalletLoginOptions = {}): Promise<[Account | null, Error | null]> {
+    const loginOptions = { ...options };
     try {
       let nAccountInfo = null;
       // 需要返回用户信息的情况下，而且没有传过来的时候，则需要从本地获取
-      if (isIframeOpen()) {
+      if (loginOptions.needQuickPassword !== false && isIframeOpen()) {
         const currentAccount = await getData(store_account, "currentAccount");
         nAccountInfo =
           currentAccount && currentAccount.value
             ? currentAccount.value
             : undefined;
       }
-      const account = await this.accountLoginWithWalletCall(nAccountInfo);
-      if (account && account.accountInfo && account.accountInfo.nftAccount) {
+      const account = await this.accountLoginWithWalletCall(nAccountInfo, loginOptions);
+      if (loginOptions.needQuickPassword !== false && account && account.accountInfo && account.accountInfo.nftAccount) {
         updateData(store_account, {
           key: "currentAccount",
           value: account.accountInfo,
@@ -337,6 +366,10 @@ export class AuthModule implements DCModule, IAuthOperations {
       console.log("=================accountLogin success");
 
       if (mnemonic) {
+        // Check the NFT owner's subscription before creating an app account or
+        // obtaining tokens, even if the app account has never been registered.
+        const storageStatus = await this.checkStorageLogin(userPubkey.toString());
+        if (storageStatus === "grace") this.context.dbThreadId = "";
         // 登录成功，清空临时私钥
         this.context.privateKey = null;
         this.context.publicKey = undefined;
@@ -387,8 +420,8 @@ export class AuthModule implements DCModule, IAuthOperations {
             return privateKey.sign(payload);
           },
         );
-        // 登录后检查用户空间
-        await this.checkSpaceAfterLogin(publicKey.toString());
+        // 登录后仍尝试补充链下资源，失败不阻断已通过身份验证的登录。
+        if (storageStatus === "active") await this.checkSpaceAfterLoginSafely(publicKey.toString());
 
         // 定时维系token
         this.startDcPeerTokenKeepValidTask();
@@ -645,6 +678,7 @@ export class AuthModule implements DCModule, IAuthOperations {
   async generateAppAccount(
     appId: string,
     mnemonic: string,
+    options: { signal?: AbortSignal } = {},
   ): Promise<[string | null, Error | null]> {
     try {
       this.assertInitialized();
@@ -652,6 +686,7 @@ export class AuthModule implements DCModule, IAuthOperations {
       const [pubKeyStr, err] = await accountManager.generateAppAccount(
         appId,
         mnemonic,
+        options,
       );
       if (err !== null) {
         return [null, err];
