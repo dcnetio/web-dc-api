@@ -248,6 +248,22 @@ new DC({
 | `swUrl` | 否 | 文件流 Service Worker 脚本地址；未设置时文件模块会尝试使用同源 `/sw.js` |
 | `logLevel` | 否 | SDK 日志级别，例如 `LogLevel.WARN` |
 
+钱包登录选项在每次调用时直接传入，不放在 `appInfo` 中：
+
+```ts
+const [account, error] = await dc.auth.accountLoginWithWallet({
+  needQuickPassword: false,
+  loginMethod: "wechat",
+});
+```
+
+| 登录参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `needQuickPassword` | `true` | `false` 时跳过快捷密码，每次都需重新登录，不保存本次登录凭据。钱包自身仍需快捷密码。 |
+| `loginMethod` | `"wechat"` | 默认入口，可选 `"phone"` 或 `"password"`，用户仍可切换。微信/短信只提供应用账号，不提供 EVM 权限。 |
+
+选项仅作用于本次调用；下一次省略参数时恢复默认值。`accountLoginWithWallet()` 的原有无参调用继续有效。底层 `accountLoginWithWalletCall(accountInfo, options)` 保留第一个账号参数，登录选项放在第二个参数；`getLoginInfo(options)` 也可传入 `needQuickPassword: false` 来禁止读取缓存登录。
+
 `dc.init()` 可重复调用；实例已经初始化时会直接返回 `true`。应用中应复用一个实例，避免建立重复的 P2P 和数据库连接。
 
 文件模块初始化时会自动尝试注册 Service Worker。浏览器不支持、页面不是 HTTPS/localhost 或脚本不存在时，注册失败只会记录日志，不会导致整个 `dc.init()` 失败；不需要媒体 Range 请求或 seek 时可忽略该能力。SDK 构建产物包含 `dist/sw.js`，但浏览器要求 Service Worker 与应用同源，因此接入方仍需把它部署到应用根目录。完整步骤见 [Service Worker 媒体访问](#service-worker-媒体访问)。

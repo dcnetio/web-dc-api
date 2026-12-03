@@ -21,6 +21,7 @@ import { WalletManager } from "../implements/wallet/manager";
 import {
   Account,
   AccountInfo,
+  WalletLoginOptions,
   DCConnectInfo,
   EIP712SignReqMessage,
   NFTBindStatus,
@@ -90,6 +91,7 @@ export class AuthModule implements DCModule, IAuthOperations {
    */
   async accountLoginWithWalletCall(
     accountInfo: AccountInfo = {} as AccountInfo,
+    options: WalletLoginOptions = {},
   ): Promise<Account> {
     try {
       this.assertInitialized();
@@ -97,7 +99,7 @@ export class AuthModule implements DCModule, IAuthOperations {
       if (!this.context.connectedDc?.client) {
         throw new Error("dcClient is null");
       }
-      const data = await this.walletManager.openConnect(accountInfo);
+      const data = await this.walletManager.openConnect(accountInfo, options);
       const publicKey = new Ed25519PubKey(data.appAccount);
       const storageStatus = await this.checkStorageLogin(publicKey.toString());
       if (storageStatus === "grace") this.context.dbThreadId = "";
@@ -125,14 +127,14 @@ export class AuthModule implements DCModule, IAuthOperations {
     }
   }
 
-  async getLoginInfo(): Promise<[Account | null, Error | null]> {
+  async getLoginInfo(options: WalletLoginOptions = {}): Promise<[Account | null, Error | null]> {
     try {
       this.assertInitialized();
 
       if (!this.context.connectedDc?.client) {
         throw new Error("dcClient is null");
       }
-      const account: Account = await this.walletManager.getLoginInfo(); // getLoginInfo 返回登录信息{nftAccount, appAccount, ethAccount}
+      const account: Account = await this.walletManager.getLoginInfo(options); // getLoginInfo 返回登录信息{nftAccount, appAccount, ethAccount}
       const publicKey = new Ed25519PubKey(account.appAccount);
       const storageStatus = await this.checkStorageLogin(publicKey.toString());
       if (storageStatus === "grace") this.context.dbThreadId = "";
@@ -273,19 +275,20 @@ export class AuthModule implements DCModule, IAuthOperations {
    * 账户登录(钱包登录)不抛出异常
    * @returns [账户信息, 错误信息]
    */
-  async accountLoginWithWallet(): Promise<[Account | null, Error | null]> {
+  async accountLoginWithWallet(options: WalletLoginOptions = {}): Promise<[Account | null, Error | null]> {
+    const loginOptions = { ...options };
     try {
       let nAccountInfo = null;
       // 需要返回用户信息的情况下，而且没有传过来的时候，则需要从本地获取
-      if (isIframeOpen()) {
+      if (loginOptions.needQuickPassword !== false && isIframeOpen()) {
         const currentAccount = await getData(store_account, "currentAccount");
         nAccountInfo =
           currentAccount && currentAccount.value
             ? currentAccount.value
             : undefined;
       }
-      const account = await this.accountLoginWithWalletCall(nAccountInfo);
-      if (account && account.accountInfo && account.accountInfo.nftAccount) {
+      const account = await this.accountLoginWithWalletCall(nAccountInfo, loginOptions);
+      if (loginOptions.needQuickPassword !== false && account && account.accountInfo && account.accountInfo.nftAccount) {
         updateData(store_account, {
           key: "currentAccount",
           value: account.accountInfo,

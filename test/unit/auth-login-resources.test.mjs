@@ -56,7 +56,10 @@ function setup(failure) {
     },
     OffChainSpaceLimit: 10 * 1024 * 1024, OffChainOpTimesLimit: 1000, OffChainOpTimes: 20000,
     logger: { info() {}, warn(...args) { state.warnings.push(args); } },
-    isIframeOpen: () => false,
+    isIframeOpen: () => state.iframe === true,
+    store_account: 'accounts',
+    getData: async () => { state.savedReads = (state.savedReads || 0) + 1; return { value: { nftAccount: 'saved' } }; },
+    updateData: () => { state.savedWrites = (state.savedWrites || 0) + 1; },
   };
   const Auth = new Function(...Object.keys(dependencies), `${code}; return AuthModule;`)(...Object.values(dependencies));
   const auth = new Auth();
@@ -96,6 +99,38 @@ const logins = {
   wallet: auth => auth.accountLoginWithWallet(),
   restore: auth => auth.getLoginInfo(),
 };
+
+test('public wallet login forwards per-call options and skips saved accounts when quick password is disabled', async () => {
+  const state = setup();
+  state.iframe = true;
+  const calls = [];
+  state.auth.walletManager.openConnect = async (accountInfo, options) => {
+    calls.push({ accountInfo, options });
+    return { appAccount: new Uint8Array([1]), accountInfo: { nftAccount: 'new' } };
+  };
+  const options = { needQuickPassword: false, loginMethod: 'phone' };
+  assert.equal((await state.auth.accountLoginWithWallet(options))[1], null);
+  assert.deepEqual(calls[0].options, options);
+  assert.equal(calls[0].accountInfo, null);
+  assert.equal(state.savedReads || 0, 0);
+  assert.equal(state.savedWrites || 0, 0);
+  assert.equal((await state.auth.accountLoginWithWallet())[1], null);
+  assert.deepEqual(calls[1].options, {});
+  assert.equal(calls[1].accountInfo.nftAccount, 'saved');
+  assert.equal(state.savedReads, 1);
+  assert.equal(state.savedWrites, 1);
+});
+
+test('the low-level wallet call keeps accountInfo as the first argument', async () => {
+  const state = setup();
+  const accountInfo = { nftAccount: 'legacy-account' };
+  const options = { needQuickPassword: false, loginMethod: 'password' };
+  state.auth.walletManager.openConnect = async (...args) => {
+    assert.deepEqual(args, [accountInfo, options]);
+    return { appAccount: new Uint8Array([1]) };
+  };
+  await state.auth.accountLoginWithWalletCall(accountInfo, options);
+});
 for (const [name, login] of Object.entries(logins)) {
   for (const failure of [undefined, 'space', 'space-result', 'times', 'usage', 'lookup']) {
     test(`${name} login survives resource ${failure || 'success'} and completes the session`, async () => {
