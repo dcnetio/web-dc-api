@@ -1,0 +1,148 @@
+import type { WalletLoginOptions } from "./types/types";
+
+export const WECHAT_RETURN_PARAMS = ["dc_wechat_state", "dc_wechat_code", "dc_wechat_error"] as const;
+export const WECHAT_REDIRECT_TTL = 300000;
+
+export function httpUrl(raw: string): URL {
+  const url = new URL(raw);
+  if (!/^https?:$/.test(url.protocol) || url.username || url.password) {
+    throw new Error("Invalid WeChat redirect URL");
+  }
+  return url;
+}
+
+// Keep the configured redirect_uri intact; the bridge uses the same wallet route.
+export function parseWechatRedirect(raw: string, state: string, walletLogin: URL) {
+  const auth = httpUrl(raw);
+  const redirect = httpUrl(auth.searchParams.get("redirect_uri") || "");
+  if (!/^[a-f0-9]{64}$/.test(state) ||
+      auth.origin !== "https://open.weixin.qq.com" ||
+      auth.pathname !== "/connect/oauth2/authorize" ||
+      auth.searchParams.get("state") !== state ||
+      auth.searchParams.get("scope") !== "snsapi_base" ||
+      auth.searchParams.get("response_type") !== "code" ||
+      !auth.searchParams.get("appid") ||
+      redirect.origin !== walletLogin.origin || redirect.pathname !== walletLogin.pathname) {
+    throw new Error("Invalid WeChat authorization URL or callback route");
+  }
+  return { auth, redirect };
+}
+
+interface Pending {
+  state: string;
+  appId: string;
+  wallet: string;
+  returnUrl: string;
+  expires: number;
+  options: WalletLoginOptions;
+}
+
+interface Callback extends Pending {
+  code: string;
+  error: string;
+}
+
+export interface WechatAuthorizationCallback {
+  code: string;
+  state: string;
+}
+
+// DApp-owned state survives top-level navigation. No private keys or login tokens.
+export class WechatRedirect {
+  private callback: Callback | null = null;
+  private failure = "";
+  private departed = false;
+  private key: string;
+  private login: URL;
+
+  constructor(private appId: string, walletBase: string) {
+    this.key = "dc_wechat_pending:" + appId;
+    this.login = new URL(walletBase.replace(/\/$/, "") + "/login");
+    this.capture();
+  }
+
+  private capture(): void {
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    if (!WECHAT_RETURN_PARAMS.some(key => url.searchParams.has(key))) return;
+    // Another SDK instance on the same page may own this callback.
+    let claimed = false;
+    try {
+      const raw = window.sessionStorage.getItem(this.key);
+      if (!raw) return;
+      const saved = JSON.parse(raw) as Pending;
+      if (saved.appId !== this.appId || saved.wallet !== this.login.href ||
+          saved.state !== url.searchParams.get("dc_wechat_state")) return;
+      claimed = true;
+      if (!/^[a-f0-9]{64}$/.test(saved.state) ||
+          httpUrl(saved.returnUrl).origin !== url.origin ||
+          !Number.isFinite(saved.expires) || saved.expires <= Date.now() ||
+          typeof saved.options?.needQuickPassword !== "boolean") {
+        throw new Error("微信登录回调无效或已过期，请重新登录");
+      }
+      const code = url.searchParams.get("dc_wechat_code") || "";
+      const error = url.searchParams.get("dc_wechat_error") || "";
+      if ((!code && !error) || code.length > 512) throw new Error("微信授权未完成，请重新登录");
+      this.callback = { ...saved, code, error };
+      // Restore the exact original query and hash, including SPA routes.
+      window.history.replaceState(null, "", saved.returnUrl);
+    } catch (reason) {
+      this.callback = null;
+      this.failure = reason instanceof Error ? reason.message : "微信登录恢复失败";
+      if (claimed) {
+        for (const key of WECHAT_RETURN_PARAMS) url.searchParams.delete(key);
+        window.history.replaceState(null, "", url.href);
+      }
+    } finally {
+      // The code lives only in this instance after capture. Refresh requires a new login.
+      if (claimed) {
+        try { window.sessionStorage.removeItem(this.key); } catch { /* Storage may be disabled. */ }
+      }
+    }
+  }
+
+  hasCallback(): boolean { return !!this.callback || !!this.failure; }
+  hasDeparted(): boolean { return this.departed; }
+
+  cancelDeparture(): void {
+    this.departed = false;
+    try { window.sessionStorage.removeItem(this.key); } catch { /* Keep retry available when storage is blocked. */ }
+  }
+
+  resume(): Callback | null {
+    if (this.failure) {
+      const message = this.failure;
+      this.failure = "";
+      throw new Error(message);
+    }
+    if (this.callback && (this.callback.error || this.callback.expires <= Date.now())) {
+      this.callback = null;
+      throw new Error("微信授权未完成或已过期，请重新登录");
+    }
+    return this.callback;
+  }
+
+  clear(): void { this.callback = null; }
+
+  begin(authorizationUrl: string, state: string, options: WalletLoginOptions): URL {
+    const { redirect } = parseWechatRedirect(authorizationUrl, state, this.login);
+    const returnUrl = httpUrl(window.location.href);
+    for (const key of WECHAT_RETURN_PARAMS) {
+      if (returnUrl.searchParams.has(key)) returnUrl.searchParams.delete(key);
+    }
+    const saved: Pending = {
+      state, appId: this.appId, wallet: this.login.href, returnUrl: returnUrl.href,
+      expires: Date.now() + WECHAT_REDIRECT_TTL,
+      options: { needQuickPassword: options.needQuickPassword !== false, loginMethod: "wechat" },
+    };
+    window.sessionStorage.setItem(this.key, JSON.stringify(saved));
+    if (window.sessionStorage.getItem(this.key) !== JSON.stringify(saved)) {
+      throw new Error("无法保存微信登录状态，请允许会话存储后重试");
+    }
+    const bridge = new URL(redirect);
+    bridge.searchParams.set("wechatRedirect", "1");
+    bridge.hash = new URLSearchParams({ authorizationUrl, state, returnUrl: saved.returnUrl }).toString();
+    this.departed = true;
+    return bridge;
+  }
+}

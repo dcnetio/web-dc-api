@@ -81,6 +81,7 @@ function setup(failure) {
   };
   auth.assertInitialized = () => {};
   auth.walletManager = {
+    resolveLoginOptions: options => ({ ...(state.resumedOptions || options) }),
     openConnect: async () => { if (failure === 'wallet') throw failureError; return { ...account }; },
     getLoginInfo: async () => { if (failure === 'wallet') throw failureError; return { ...account }; },
   };
@@ -99,6 +100,23 @@ const logins = {
   wallet: auth => auth.accountLoginWithWallet(),
   restore: auth => auth.getLoginInfo(),
 };
+
+test('resumed OAuth policy also disables DApp-side account cache reads and writes', async () => {
+  const state = setup();
+  state.iframe = true;
+  state.resumedOptions = { needQuickPassword: false, loginMethod: 'wechat' };
+  let sent;
+  state.auth.walletManager.openConnect = async (_account, options) => {
+    sent = options;
+    return { appAccount: new Uint8Array([1]), accountInfo: { nftAccount: 'fresh' } };
+  };
+  const [account, error] = await state.auth.accountLoginWithWallet();
+  assert.equal(error, null);
+  assert.ok(account);
+  assert.equal(sent.needQuickPassword, false);
+  assert.equal(state.savedReads || 0, 0);
+  assert.equal(state.savedWrites || 0, 0);
+});
 
 test('public wallet login forwards per-call options and skips saved accounts when quick password is disabled', async () => {
   const state = setup();

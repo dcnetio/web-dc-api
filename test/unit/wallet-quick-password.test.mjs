@@ -9,8 +9,12 @@ const declaration = source.statements.find(node => ts.isClassDeclaration(node) &
 const code = ts.transpileModule(declaration.getText(source).replace('export class', 'class'), {
   compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS },
 }).outputText;
-const Manager = new Function('walletUrl', 'appOrigin', 'appUrl', 'shouldReturnUserInfo', 'walletConnectTimeout', 'WalletError', 'walletOrigin', `${code}; return WalletManager;`)(
-  'https://wallet.example', 'https://dapp.example', 'https://dapp.example/app', false, 300000, Error, 'https://wallet.example',
+const redirectExports = {};
+new Function('exports', ts.transpileModule(readFileSync(new URL('../../lib/common/wechat-redirect.ts', import.meta.url), 'utf8'), {
+  compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS },
+}).outputText)(redirectExports);
+const Manager = new Function('walletUrl', 'appOrigin', 'appUrl', 'shouldReturnUserInfo', 'walletConnectTimeout', 'WalletError', 'walletOrigin', 'WechatRedirect', 'isIframeOpen', 'walletWindowName', `${code}; return WalletManager;`)(
+  'https://wallet.example', 'https://dapp.example', 'https://dapp.example/app', false, 300000, Error, 'https://wallet.example', redirectExports.WechatRedirect, () => globalThis.__walletIframeMode ?? true, 'walletWindow',
 );
 
 for (const needQuickPassword of [undefined, true, false]) {
@@ -66,7 +70,7 @@ test('WeChat callback rebuilds the bridge channel while a connection is pending'
   manager.initCommChannel = async () => { rebuilds++; manager.channelPort2 = { id: 'fresh-port' }; };
   manager.walletWindow = { postMessage: (...args) => posted.push(args) };
   // The class's globals include walletOrigin in the production module.
-  await manager.listenFromWallet({ origin: 'https://wallet.example', data: { type: 'walletLoaded' } });
+  await manager.listenFromWallet({ origin: 'https://wallet.example', source: manager.walletWindow, data: { type: 'walletLoaded' } });
   assert.equal(rebuilds, 1);
   assert.equal(posted.length, 1);
   assert.equal(posted[0][2][0].id, 'fresh-port');
@@ -114,4 +118,226 @@ test('an in-progress login snapshots its options and rejects a conflicting concu
   assert.equal(calls, 1);
   assert.equal(sent[0].needQuickPassword, false);
   assert.equal(sent[0].loginMethod, 'phone');
+});
+
+test('getLoginInfo resumes fresh OAuth and preserves the original no-cache policy', async () => {
+  const manager = new Manager({ appInfo: { appId: 'app' } });
+  let callback = { code: 'once', state: 'a'.repeat(64), options: { needQuickPassword: false, loginMethod: 'wechat' } };
+  manager.wechatRedirect = {
+    hasCallback: () => !!callback, resume: () => callback, clear: () => { callback = null; },
+  };
+  let opened;
+  manager.openWalletForChannel = async (options, callback) => { opened = new URL(manager.getWalletPageUrl(options, callback)); return null; };
+  const messages = [];
+  manager.sendMessageToIframe = async message => {
+    messages.push(message);
+    return { data: { data: { message: { appAccount: 'key' } } } };
+  };
+  await manager.getLoginInfo();
+  assert.equal(opened.pathname, '/login');
+  assert.equal(opened.searchParams.get('code'), 'once');
+  assert.equal(opened.searchParams.get('needQuickPassword'), 'false');
+  assert.deepEqual(messages.map(m => m.type), ['connect']);
+  assert.equal(messages[0].data.needQuickPassword, false);
+  assert.equal(callback, null);
+  assert.equal(manager.getWalletPageUrl().includes('code='), false);
+});
+
+test('top-level authorization accepts only the active wallet iframe and application', async t => {
+  const oldWindow = globalThis.window, oldDocument = globalThis.document;
+  t.after(() => { globalThis.window = oldWindow; globalThis.document = oldDocument; });
+  const source = {}, navigated = [], replies = [];
+  globalThis.window = { location: { href: 'https://dapp.example/app', assign: url => navigated.push(url) } };
+  globalThis.document = { getElementById: () => ({ contentWindow: source }) };
+  const manager = new Manager({ appInfo: { appId: 'app' } });
+  manager.openConnectPromise = Promise.resolve();
+  manager.openConnectOptions = { needQuickPassword: false, loginMethod: 'wechat' };
+  const begins = [];
+  manager.wechatRedirect = { hasDeparted: () => false, begin: (...args) => { begins.push(args); return new URL('https://wallet.example/login?wechatRedirect=1'); } };
+  const event = { origin: 'https://wallet.example', source,
+    data: { type: 'wechatOAuthRedirect', data: { appId: 'app', authorizationUrl: 'auth', authorizationId: 'state' } },
+    ports: [{ postMessage: value => replies.push(value), close() {} }],
+  };
+  await manager.listenFromWallet({ ...event, origin: 'https://evil.example' });
+  await manager.listenFromWallet({ ...event, source: {} });
+  await manager.listenFromWallet({ ...event, data: { ...event.data, data: { ...event.data.data, appId: 'wrong-app' } } });
+  assert.equal(begins.length, 0);
+  await manager.listenFromWallet(event);
+  assert.equal(begins.length, 1);
+  assert.equal(begins[0][2].needQuickPassword, false);
+  assert.deepEqual(replies, [{ success: true }]);
+  assert.equal(navigated.length, 1);
+});
+
+test('wallet login tracks app metadata set after SDK initialization', async () => {
+  const context = { appInfo: { appId: '' } };
+  const manager = new Manager(context);
+  context.appInfo = { appId: 'later-app' };
+  assert.equal(new URL(manager.getWalletPageUrl()).searchParams.get('appId'), 'later-app');
+  manager.resolveLoginOptions();
+  assert.equal(manager.wechatAppId, 'later-app');
+});
+
+test('browser Back cannot restore a stuck authorization spinner from bfcache', t => {
+  const old = globalThis.window;
+  t.after(() => { globalThis.window = old; });
+  let pageshow, reloads = 0;
+  globalThis.window = {
+    location: { href: 'https://dapp.example/', reload: () => reloads++ },
+    addEventListener(type, handler) { if (type === 'pageshow') pageshow = handler; },
+  };
+  const manager = new Manager({ appInfo: { appId: 'app' } });
+  manager.wechatRedirect = { hasDeparted: () => true };
+  pageshow({ persisted: false });
+  assert.equal(reloads, 0);
+  pageshow({ persisted: true });
+  assert.equal(reloads, 1);
+});
+
+test('signing and renewal URLs cannot consume or carry a pending WeChat callback', async () => {
+  const manager = new Manager({ appInfo: { appId: 'app' } });
+  manager.wechatRedirect = {
+    resume: () => assert.fail('non-login operations must not consume OAuth'),
+  };
+  // Both signing and renewal use this common URL builder.
+  const url = new URL(manager.getWalletPageUrl({ loginMethod: 'password' }));
+  assert.equal(url.pathname, '/home');
+  assert.equal(url.searchParams.has('code'), false);
+  assert.equal(url.searchParams.has('state'), false);
+  assert.equal(url.searchParams.get('loginMethod'), 'password');
+});
+
+test('wallet-open failure rejects the login and releases its lock for a later operation', async () => {
+  const manager = new Manager({ appInfo: { appId: 'app' } });
+  manager.openWalletForChannel = async () => { throw new Error('window cannot open'); };
+  await assert.rejects(manager.openConnect(), /window cannot open|openConnect error/);
+  assert.equal(manager.openConnectPromise, null);
+  assert.equal(manager.openConnectOptions, null);
+  manager.openWalletForChannel = async () => null;
+  manager.sendMessageToIframe = async () => ({ data: { data: { message: { appAccount: 'key' } } } });
+  assert.equal((await manager.openConnect({}, { loginMethod: 'password' })).appAccount, 'key');
+});
+
+test('cached-login retrieval retains the bridge-only path without an OAuth callback', async () => {
+  const manager = new Manager({ appInfo: { appId: 'app' } });
+  manager.openConnect = () => assert.fail('must not open an interactive login');
+  manager.initCommChannel = async () => {};
+  manager.sendMessageToIframe = async message => {
+    assert.equal(message.type, 'getLoginInfo');
+    return { data: { data: { message: { appAccount: 'cached' } } } };
+  };
+  assert.equal((await manager.getLoginInfo()).appAccount, 'cached');
+});
+
+for (const operation of ['signMessage', 'signEIP712Message', 'renewStorage']) {
+  test(`${operation} keeps the ordinary popup URL even with pending OAuth`, async t => {
+    const old = globalThis.window, oldMode = globalThis.__walletIframeMode;
+    t.after(() => { globalThis.window = old; globalThis.__walletIframeMode = oldMode; });
+    globalThis.__walletIframeMode = false;
+    const opened = [], posted = [];
+    globalThis.window = {
+      location: { href: 'https://dapp.example/app' },
+      open(url, name) { opened.push({ url: new URL(url), name }); return { postMessage: message => posted.push(message) }; },
+    };
+    const manager = new Manager({ appInfo: { appId: 'app' } });
+    manager.wechatRedirect = { resume: () => assert.fail('other operations must not consume the OAuth code') };
+    manager.initCommChannel = async () => {};
+    const sent = [];
+    manager.sendMessageToIframe = async message => {
+      sent.push(message);
+      return { data: { data: { message: { signature: 'signed' } } } };
+    };
+    if (operation === 'renewStorage') {
+      assert.equal(await manager.openWalletAndSend({ type: 'renewStorage' }), true);
+      assert.equal(posted[0].type, 'renewStorage');
+    } else {
+      assert.equal((await manager[operation]({ message: 'test' })).signature, 'signed');
+      assert.equal(sent[0].type, operation);
+    }
+    assert.equal(opened.length, 1);
+    assert.equal(opened[0].name, 'walletWindow');
+    assert.equal(opened[0].url.pathname, '/home');
+    assert.equal(opened[0].url.searchParams.has('code'), false);
+    assert.equal(opened[0].url.searchParams.has('state'), false);
+  });
+}
+
+test('duplicate walletLoaded messages rebuild exactly one channel and ignore unrelated windows', async () => {
+  const manager = new Manager({ appInfo: { appId: 'app' } });
+  let release, rebuilds = 0;
+  const ready = new Promise(resolve => { release = resolve; });
+  const posts = [];
+  manager.walletWindow = { postMessage: (...args) => posts.push(args) };
+  manager.openConnectPromise = Promise.resolve();
+  manager.initCommChannel = async () => {
+    rebuilds++;
+    await ready;
+    manager.channelPort2 = { id: 'one-channel' };
+  };
+  const event = { origin: 'https://wallet.example', source: manager.walletWindow, data: { type: 'walletLoaded' } };
+  await manager.listenFromWallet({ ...event, source: {} });
+  assert.equal(rebuilds, 0);
+  const first = manager.listenFromWallet(event), duplicate = manager.listenFromWallet(event);
+  assert.equal(rebuilds, 1);
+  release();
+  await Promise.all([first, duplicate]);
+  assert.equal(posts.length, 1);
+  assert.equal(manager.walletChannelSetup, null);
+});
+
+test('failed top-level navigation reports failure, removes pending state and permits retry', async t => {
+  const oldWindow = globalThis.window, oldDocument = globalThis.document;
+  t.after(() => { globalThis.window = oldWindow; globalThis.document = oldDocument; });
+  const state = 'a'.repeat(64), records = new Map(), replies = [];
+  const source = {};
+  let blocked = true, navigations = 0;
+  globalThis.window = {
+    location: { href: 'https://dapp.example/app', assign() { if (blocked) throw new Error('navigation blocked'); navigations++; } },
+    sessionStorage: { getItem: key => records.get(key), setItem: (key, value) => records.set(key, value), removeItem: key => records.delete(key) },
+  };
+  globalThis.document = { getElementById: () => ({ contentWindow: source }) };
+  const manager = new Manager({ appInfo: { appId: 'app' } });
+  manager.openConnectPromise = Promise.resolve();
+  manager.openConnectOptions = { needQuickPassword: false, loginMethod: 'wechat' };
+  const authorizationUrl = 'https://open.weixin.qq.com/connect/oauth2/authorize?' + new URLSearchParams({
+    appid: 'wx', redirect_uri: 'https://wallet.example/login?method=wechat', state, scope: 'snsapi_base', response_type: 'code',
+  });
+  const event = { origin: 'https://wallet.example', source,
+    data: { type: 'wechatOAuthRedirect', data: { appId: 'app', authorizationUrl, authorizationId: state } },
+    ports: [{ postMessage: reply => replies.push(reply), close() {} }],
+  };
+  await manager.listenFromWallet(event);
+  assert.deepEqual(replies, [{ success: false, message: 'navigation blocked' }]);
+  assert.equal(records.size, 0);
+  assert.equal(manager.wechatRedirect.hasDeparted(), false);
+  blocked = false;
+  await manager.listenFromWallet(event);
+  assert.equal(replies.at(-1).success, true);
+  assert.equal(navigations, 1);
+  await manager.listenFromWallet(event);
+  assert.equal(replies.at(-1).success, false);
+  assert.equal(navigations, 1);
+  assert.equal(records.size, 1);
+});
+
+test('failed wallet channel setup releases duplicate notifications and allows a later retry', async () => {
+  const manager = new Manager({ appInfo: { appId: 'app' } });
+  let release, attempts = 0;
+  const ready = new Promise(resolve => { release = resolve; });
+  const posts = [];
+  manager.walletWindow = { postMessage: (...args) => posts.push(args) };
+  manager.openConnectPromise = Promise.resolve();
+  manager.initCommChannel = async () => {
+    attempts++;
+    if (attempts === 1) { await ready; throw new Error('bridge unavailable'); }
+    manager.channelPort2 = { id: 'retry-port' };
+  };
+  const event = { origin: 'https://wallet.example', source: manager.walletWindow, data: { type: 'walletLoaded' } };
+  const first = manager.listenFromWallet(event), duplicate = manager.listenFromWallet(event);
+  release();
+  await Promise.all([first, duplicate]);
+  assert.equal(manager.walletChannelSetup, null);
+  await manager.listenFromWallet(event);
+  assert.equal(attempts, 2);
+  assert.equal(posts.length, 1);
 });
