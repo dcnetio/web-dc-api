@@ -264,6 +264,23 @@ const [account, error] = await dc.auth.accountLoginWithWallet({
 
 选项仅作用于本次调用；下一次省略参数时恢复默认值。`accountLoginWithWallet()` 的原有无参调用继续有效。底层 `accountLoginWithWalletCall(accountInfo, options)` 保留第一个账号参数，登录选项放在第二个参数；`getLoginInfo(options)` 也可传入 `needQuickPassword: false` 来禁止读取缓存登录。
 
+微信内使用 iframe 钱包时，点击微信授权会由 DApp 顶层跳转到钱包中转页，再进入微信授权。回调只把一次性 `code/state` 带回原 DApp；dcapi 校验本次请求、清理回调参数，并恢复完整的原地址（包括 query 和 hash）。重新建立钱包 iframe 后才兑换授权码，继续原有绑定手机号、登录和账号连接流程。不会开启第二个窗口，也不会把私钥或登录 token 放入回跳 URL。
+
+顶层跳转会重新加载 DApp，因此业务启动时需要调用 `getLoginInfo()` 或 `accountLoginWithWallet()` 继续登录，并重新执行业务侧的登录成功处理。已有启动恢复逻辑可复用；只在按钮点击时登录的应用，可增加下面的入口。`getLoginInfo()` 发现微信回调时会继续本次登录（优先于缓存），并保留跳转前的 `needQuickPassword` 设置。
+
+```ts
+// dc.init() 成功后执行。无缓存、无回调时保持未登录，用户仍可点击登录按钮。
+const [account, error] = await dc.auth.getLoginInfo();
+if (account && !error) {
+  // 复用按钮登录成功后的业务处理，例如更新用户状态。
+  onLoginSuccess(account);
+}
+```
+
+如果应用始终禁止缓存登录，启动时同样传 `getLoginInfo({ needQuickPassword: false })`；它仍可恢复刚完成的微信授权。回调仅在当前会话、对应 appId 和五分钟有效期内使用一次；刷新恢复页面后需要重新授权。页面草稿和滚动位置由 DApp 保存，SDK 仅恢复登录选项和 URL。DApp 到钱包的导航需要保留来源 origin（浏览器默认的 `strict-origin-when-cross-origin` 即可）；不要为这次导航设置 `no-referrer`，钱包中转页会核对来源与返回地址。
+
+此流程需要同时更新 dcapi 与 wallet-web。公众号配置的回调必须指向同一钱包版本的 `/login?method=wechat`；普通桌面弹窗和独立钱包登录继续使用原流程。
+
 `dc.init()` 可重复调用；实例已经初始化时会直接返回 `true`。应用中应复用一个实例，避免建立重复的 P2P 和数据库连接。
 
 文件模块初始化时会自动尝试注册 Service Worker。浏览器不支持、页面不是 HTTPS/localhost 或脚本不存在时，注册失败只会记录日志，不会导致整个 `dc.init()` 失败；不需要媒体 Range 请求或 seek 时可忽略该能力。SDK 构建产物包含 `dist/sw.js`，但浏览器要求 Service Worker 与应用同源，因此接入方仍需把它部署到应用根目录。完整步骤见 [Service Worker 媒体访问](#service-worker-媒体访问)。

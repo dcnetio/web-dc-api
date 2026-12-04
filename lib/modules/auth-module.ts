@@ -94,7 +94,7 @@ export class AuthModule implements DCModule, IAuthOperations {
     options: WalletLoginOptions = {},
   ): Promise<Account> {
     try {
-      this.assertInitialized();
+      await this.assertInitialized();
 
       if (!this.context.connectedDc?.client) {
         throw new Error("dcClient is null");
@@ -129,7 +129,7 @@ export class AuthModule implements DCModule, IAuthOperations {
 
   async getLoginInfo(options: WalletLoginOptions = {}): Promise<[Account | null, Error | null]> {
     try {
-      this.assertInitialized();
+      await this.assertInitialized();
 
       if (!this.context.connectedDc?.client) {
         throw new Error("dcClient is null");
@@ -276,8 +276,10 @@ export class AuthModule implements DCModule, IAuthOperations {
    * @returns [账户信息, 错误信息]
    */
   async accountLoginWithWallet(options: WalletLoginOptions = {}): Promise<[Account | null, Error | null]> {
-    const loginOptions = { ...options };
+    const requestedOptions = { ...options };
     try {
+      await this.assertInitialized();
+      const loginOptions = this.walletManager.resolveLoginOptions(requestedOptions);
       let nAccountInfo = null;
       // 需要返回用户信息的情况下，而且没有传过来的时候，则需要从本地获取
       if (loginOptions.needQuickPassword !== false && isIframeOpen()) {
