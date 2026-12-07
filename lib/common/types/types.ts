@@ -55,6 +55,14 @@ export interface APPInfo {
   themeColor?: string;
 }
 
+/** 本次钱包登录的选项；省略时使用默认值，不继承上一次调用。 */
+export interface WalletLoginOptions {
+  /** 默认 true。false 时钱包跳过快捷密码设置，每次连接均需重新登录。 */
+  needQuickPassword?: boolean;
+  /** 默认 wechat；指定钱包默认登录入口，仍允许用户切换。 */
+  loginMethod?: "wechat" | "phone" | "password";
+}
+
 export interface ThemeObj {
   theme: string;
   appId: string;
