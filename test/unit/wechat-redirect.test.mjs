@@ -2,17 +2,20 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import ts from 'typescript';
+import nacl from 'tweetnacl';
 
 const exports = {};
-new Function('exports', ts.transpileModule(readFileSync(new URL('../../lib/common/wechat-redirect.ts', import.meta.url), 'utf8'), {
+const cryptoExports = {};
+new Function('exports', 'require', ts.transpileModule(readFileSync(new URL('../../lib/common/wechat-handoff.ts', import.meta.url), 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS } }).outputText)(cryptoExports, () => nacl);
+new Function('exports', 'require', ts.transpileModule(readFileSync(new URL('../../lib/common/wechat-redirect.ts', import.meta.url), 'utf8'), {
   compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS },
-}).outputText)(exports);
-const { WechatRedirect, parseWechatRedirect } = exports;
+}).outputText)(exports, () => cryptoExports);
+const { WechatRedirect, parseWechatRedirect, WECHAT_REDIRECT_TTL } = exports;
 const state = 'a'.repeat(64);
 const wallet = 'https://wallet.example/v1';
 const login = new URL(wallet + '/login?method=wechat');
 const auth = 'https://open.weixin.qq.com/connect/oauth2/authorize?' + new URLSearchParams({
-  appid: 'wx-official', redirect_uri: login.href, state, scope: 'snsapi_base', response_type: 'code',
+  appid: 'wx-official', redirect_uri: new URL('/redirect', wallet).href, state, scope: 'snsapi_base', response_type: 'code',
 });
 
 function browser(t) {
@@ -36,7 +39,7 @@ test('redirect restores original route and fresh-login policy, and consumes the 
   const h = browser(t), original = window.location.href;
   const start = new WechatRedirect('app', wallet);
   const bridge = start.begin(auth, state, { needQuickPassword: false });
-  assert.equal(bridge.pathname, '/v1/login');
+  assert.equal(bridge.pathname, '/redirect');
   assert.equal(bridge.searchParams.get('wechatRedirect'), '1');
   assert.equal(new URLSearchParams(bridge.hash.slice(1)).get('returnUrl'), original);
   h.navigate(original.replace('#', '&dc_wechat_state=' + state + '&dc_wechat_code=once#'));
@@ -51,7 +54,7 @@ test('redirect restores original route and fresh-login policy, and consumes the 
   assert.equal(resumed.hasCallback(), false);
 });
 
-for (const reason of ['expiry', 'denied']) {
+for (const reason of ['expiry', 'denied', 'missing state', 'duplicate code']) {
   test(`invalid ${reason} callback cannot restore an account or loop OAuth`, t => {
     const h = browser(t);
     new WechatRedirect('app', wallet).begin(auth, state, {});
@@ -61,8 +64,9 @@ for (const reason of ['expiry', 'denied']) {
       h.records.set('dc_wechat_pending:app', JSON.stringify(saved));
     }
     const url = new URL(window.location.href);
-    url.searchParams.set('dc_wechat_state', state);
+    url.searchParams.set('dc_wechat_state', reason === 'missing state' ? '' : state);
     url.searchParams.set(reason === 'denied' ? 'dc_wechat_error' : 'dc_wechat_code', 'once');
+    if (reason === 'duplicate code') url.searchParams.append('dc_wechat_code', 'twice');
     h.navigate(url);
     const resumed = new WechatRedirect('app', wallet);
     assert.throws(() => resumed.resume(), /微信/);
@@ -122,6 +126,8 @@ test('authorization handoff rejects external, wrong-state and wrong-version call
   for (const [key, value] of [
     ['redirect_uri', 'https://evil.example/login'],
     ['redirect_uri', 'https://wallet.example/old/login'],
+    ['redirect_uri', 'https://wallet.example/old/redirect'],
+    ['redirect_uri', 'https://wallet.example/v1/home'],
     ['state', 'b'.repeat(64)], ['scope', 'snsapi_userinfo'],
   ]) {
     const url = new URL(auth); url.searchParams.set(key, value);
@@ -137,7 +143,40 @@ test('an authorization captured before expiry cannot be resumed after a delayed 
   new WechatRedirect('app', wallet).begin(auth, state, {});
   h.navigate('https://dapp.example/app?dc_wechat_code=once&dc_wechat_state=' + state);
   const resumed = new WechatRedirect('app', wallet);
-  t.mock.method(Date, 'now', () => now + 300001);
+  t.mock.method(Date, 'now', () => now + WECHAT_REDIRECT_TTL + 1);
   assert.throws(() => resumed.resume(), /微信授权未完成或已过期/);
   assert.equal(resumed.hasCallback(), false);
+});
+
+test('handoff crypto authenticates the packet and only the initiating DApp can decrypt it', () => {
+  const first = cryptoExports.createHandoffKeys(), other = cryptoExports.createHandoffKeys();
+  const result = { state, origin: 'https://dapp.example', privateKey: 'test-application-key' };
+  assert.notEqual(first.verifier, first.secretKey);
+  const packet = cryptoExports.sealHandoff(result, first.publicKey);
+  assert.throws(() => cryptoExports.openHandoff(packet, first.verifier), /authentication failed/);
+  assert.equal(new TextDecoder().decode(packet).includes(result.privateKey), false);
+  assert.deepEqual(cryptoExports.openHandoff(packet, first.secretKey), result);
+  assert.throws(() => cryptoExports.openHandoff(packet, other.secretKey), /authentication failed/);
+  packet[packet.length - 1] ^= 1;
+  assert.throws(() => cryptoExports.openHandoff(packet, first.secretKey), /authentication failed/);
+});
+
+test('the new redirect stores only its original route, state and options and still accepts legacy tickets', t => {
+  const h = browser(t), original = window.location.href;
+  const bridge = new WechatRedirect('app', wallet).begin(auth, state, { needQuickPassword: true });
+  const saved = JSON.parse(h.records.get('dc_wechat_pending:app'));
+  assert.equal(saved.verifier, undefined);
+  assert.equal(saved.secretKey, undefined);
+  assert.equal(new URLSearchParams(bridge.hash.slice(1)).has('context'), false);
+  const { verifier, secretKey } = cryptoExports.createHandoffKeys();
+  h.records.set('dc_wechat_pending:app', JSON.stringify({ ...saved, verifier, secretKey }));
+  const callback = new URL(original);
+  callback.searchParams.set('dc_wechat_state', state);
+  callback.searchParams.set('dc_wechat_ticket', 'c'.repeat(64));
+  h.navigate(callback);
+  const resumed = new WechatRedirect('app', wallet).resume();
+  assert.equal(resumed.ticket, 'c'.repeat(64));
+  assert.equal(resumed.code, '');
+  assert.equal(resumed.verifier, verifier);
+  assert.equal(window.location.href, original);
 });

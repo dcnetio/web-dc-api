@@ -1,5 +1,6 @@
 {
   "baseUrl": "/v0_1_19",
   "walletOrigin": "https://login.baybird.cn",
+  "wechatOfficialAppId": "wx4f98e8b70eb30945",
   "payProtocol": "/dc/pay/1.0.0"
 }

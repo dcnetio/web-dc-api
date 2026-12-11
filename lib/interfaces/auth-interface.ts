@@ -39,6 +39,7 @@ export interface IAuthOperations {
     nftAccount: string,
     password: string,
     safecode: string,
+    options?: { skipStorageCheck?: boolean },
   ): Promise<[string, Error | null]>;
 
   /**

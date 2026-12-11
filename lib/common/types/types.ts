@@ -59,7 +59,7 @@ export interface APPInfo {
 export interface WalletLoginOptions {
   /** 默认 true。false 时钱包跳过快捷密码设置，每次连接均需重新登录。 */
   needQuickPassword?: boolean;
-  /** 默认 wechat；指定钱包默认登录入口，仍允许用户切换。 */
+  /** 普通手机浏览器默认 phone，其他环境默认 wechat。用户仍可切换。 */
   loginMethod?: "wechat" | "phone" | "password";
 }
 
