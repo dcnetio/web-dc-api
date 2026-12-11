@@ -115,12 +115,11 @@ export class AuthModule implements DCModule, IAuthOperations {
       this.context.ethAddress = data.ethAccount;
       // 获取用户token
       await this.getUserToken(publicKey.string());
-      // 登录后检查用户空间
       if (storageStatus === "active") await this.checkSpaceAfterLoginSafely(publicKey.toString());
 
+      if (storageStatus === "grace") void this.renewStoragePlan();
       // 定时维系token
       this.startDcPeerTokenKeepValidTask();
-      if (storageStatus === "grace") void this.renewStoragePlan();
       return data;
     } catch (error) {
       throw error;
@@ -146,13 +145,12 @@ export class AuthModule implements DCModule, IAuthOperations {
       this.context.ethAddress = account.ethAccount;
       // 获取用户token
       await this.getUserToken(publicKey.string());
-      // 登录后检查用户空间
       if (storageStatus === "active") await this.checkSpaceAfterLoginSafely(publicKey.toString());
 
+      if (storageStatus === "grace") void this.renewStoragePlan();
       // 定时维系token
       this.startDcPeerTokenKeepValidTask();
       this.context.userInfo = account;
-      if (storageStatus === "grace") void this.renewStoragePlan();
       return [account, null];
     } catch (error) {
       return [null, error instanceof Error ? error : new Error(String(error))];
@@ -333,6 +331,7 @@ export class AuthModule implements DCModule, IAuthOperations {
     nftAccount: string,
     password: string,
     safecode: string,
+    options: { skipStorageCheck?: boolean } = {},
   ): Promise<[string, Error | null]> {
     try {
       this.assertInitialized();
@@ -368,10 +367,10 @@ export class AuthModule implements DCModule, IAuthOperations {
       console.log("=================accountLogin success");
 
       if (mnemonic) {
-        // Check the NFT owner's subscription before creating an app account or
-        // obtaining tokens, even if the app account has never been registered.
-        const storageStatus = await this.checkStorageLogin(userPubkey.toString());
-        if (storageStatus === "grace") this.context.dbThreadId = "";
+        const storageStatus = options.skipStorageCheck
+          ? undefined
+          : await this.checkStorageLogin(userPubkey.toString());
+        if (options.skipStorageCheck || storageStatus === "grace") this.context.dbThreadId = "";
         // 登录成功，清空临时私钥
         this.context.privateKey = null;
         this.context.publicKey = undefined;

@@ -48,6 +48,9 @@ export const isIframeOpen = _isIframeOpen;
 export const walletIframeOpenFlag = _walletIframeOpenFlag;
 export const walletOrigin = _walletOrigin;
 export const walletUrl = _walletOrigin + _baseUrl; // 钱包地址后面统一改成origin+version
+export const wechatOfficialAppId =
+  (globalThis as { walletWechatOfficialAppId?: string }).walletWechatOfficialAppId ||
+  configPro.wechatOfficialAppId;
 export const shouldReturnUserInfo = _shouldReturnUserInfo;
 export const walletWindowName = "walletWindow"; // 窗口名称
 export const dc_protocol = "/dc/thread/0.0.1";

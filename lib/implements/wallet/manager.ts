@@ -5,10 +5,12 @@ import {
   walletOrigin,
   walletUrl,
   walletWindowName,
+  wechatOfficialAppId,
 } from "../../common/define";
 import { DCContext } from "../../../lib/interfaces/DCContext";
 import { WechatRedirect, WECHAT_RETURN_PARAMS } from "../../common/wechat-redirect";
 import type { WechatAuthorizationCallback } from "../../common/wechat-redirect";
+import { showWechatLogin } from "./wechat-login";
 import type {
   Account,
   AccountInfo,
@@ -50,6 +52,7 @@ export class WalletManager {
   private walletIframeId: string = "dcWalletIframeId";
   private channelPort2: MessagePort | null = null;
   private iframeLoaded = false;
+  private bridgeInitPromise: Promise<boolean> | null = null;
   private walletIframeLoadPromise: Promise<boolean> | null = null;
   private openConnectPromise: Promise<Account> | null = null;
   private openConnectOptions: Required<WalletLoginOptions> | null = null;
@@ -76,20 +79,36 @@ export class WalletManager {
     }
   }
 
+  private isWechatH5(): boolean {
+    if (typeof window === "undefined" || window.top !== window || typeof navigator === "undefined") return false;
+    const ua = navigator.userAgent;
+    const wechat = window as Window & { __wxjs_environment?: string };
+    return /MicroMessenger/i.test(ua) && !/miniProgram/i.test(ua) && wechat.__wxjs_environment !== "miniprogram";
+  }
+
   resolveLoginOptions(options: WalletLoginOptions = {}): WalletLoginOptions {
     this.syncWechatApp();
     return { ...(this.wechatRedirect.resume()?.options || options) };
+  }
+
+  private defaultLoginMethod(): "phone" | "wechat" {
+    const ua = typeof navigator === "undefined" ? "" : navigator.userAgent;
+    return !/MicroMessenger/i.test(ua) && /Android|iPhone|iPad|iPod|HarmonyOS|Mobile/i.test(ua)
+      ? "phone"
+      : "wechat";
   }
 
   private getWalletPageUrl(options: WalletLoginOptions = {}, callback?: WechatAuthorizationCallback): string {
     const pageUrl = new URL(`${walletUrl.replace(/\/$/, "")}/${callback ? "login" : "home"}`);
     pageUrl.searchParams.set("origin", appOrigin);
     pageUrl.searchParams.set("appId", this.context.appInfo.appId);
-    pageUrl.searchParams.set("loginMethod", options.loginMethod || "wechat");
+    pageUrl.searchParams.set("loginMethod", options.loginMethod || this.defaultLoginMethod());
     pageUrl.searchParams.set("needQuickPassword", String(options.needQuickPassword !== false));
     if (callback) {
-      pageUrl.searchParams.set("code", callback.code);
+      if (callback.ticket) pageUrl.searchParams.set("wechatHandoff", "1");
+      else pageUrl.searchParams.set("code", callback.code);
       pageUrl.searchParams.set("state", callback.state);
+      if (callback.dappInitiated) pageUrl.searchParams.set("wechatBrowserState", "1");
       pageUrl.searchParams.set("method", "wechat");
       pageUrl.searchParams.set("wechatReturning", "1");
     }
@@ -113,8 +132,18 @@ export class WalletManager {
     return pageUrl.toString();
   }
 
-  async init(): Promise<boolean> {
-    console.log("========init walletManager", appOrigin, walletOrigin);
+  async init(deferWechatBridge = true): Promise<boolean> {
+    if (deferWechatBridge && this.isWechatH5()) return true;
+    const pending = this.bridgeInitPromise ?? this.initBridge();
+    this.bridgeInitPromise = pending;
+    try {
+      return await pending;
+    } finally {
+      if (this.bridgeInitPromise === pending) this.bridgeInitPromise = null;
+    }
+  }
+
+  private async initBridge(): Promise<boolean> {
     // Check if we are in a browser environment with document access
     if (typeof document === "undefined") {
       console.warn(
@@ -130,14 +159,11 @@ export class WalletManager {
       appOrigin.indexOf(walletOrigin) === -1 &&
       (!document.getElementById(that.iframeId) || !that.iframeLoaded);
     if (needsBridgeIframe) {
-      return new Promise(async (resolve, reject) => {
-        // html添加iframe标签，id是dcWalletIframe
-        const startTime = Date.now();
+      return new Promise(resolve => {
         let iframe = document.getElementById(
           that.iframeId,
         ) as HTMLIFrameElement;
         if (!iframe) {
-          console.log("debug================没有iframe");
           iframe = document.createElement("iframe");
           iframe.id = that.iframeId;
         }
@@ -151,41 +177,35 @@ export class WalletManager {
           this.messageListener = (event) => that.listenFromWallet(event);
           window.addEventListener("message", this.messageListener);
         }
-        const iframeLoaded = that.iframeLoaded;
-        if (!iframeLoaded) {
-          iframe.onload = async () => {
-            iframe.style.display = "none";
-            const bool = await that.initConfig(that);
-            if (bool) {
-              that.iframeLoaded = true;
-            }
-            resolve(bool);
-          };
-          iframe.onerror = () => {
-            const error = new WalletError(
-              "钱包初始化页面加载失败，请检查网络后重试",
-            );
-            console.warn(error.message);
+        let settled = false;
+        const finish = (ready: boolean) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          iframe.onload = null;
+          iframe.onerror = null;
+          that.iframeLoaded = ready;
+          if (!ready) {
             iframe.remove();
-            this.reportWalletFailure(error.message);
-            resolve(false);
-          };
-          iframe.src = `${walletUrl.replace(/\/$/, "")}/iframe?parentOrigin=${encodeURIComponent(appOrigin)}`;
-          document.body.appendChild(iframe);
-        } else {
-          const bool = await that.initConfig(that);
-          if (bool) {
-            that.iframeLoaded = true;
+            that.reportWalletFailure("钱包初始化页面加载失败，请检查网络后重试");
           }
-          resolve(bool);
-        }
+          resolve(ready);
+        };
+        const timer = setTimeout(() => finish(false), 15000);
+        iframe.onload = () => {
+          iframe.style.display = "none";
+          void that.initConfig(that, 15000).then(finish, () => finish(false));
+        };
+        iframe.onerror = () => finish(false);
+        iframe.src = `${walletUrl.replace(/\/$/, "")}/iframe?parentOrigin=${encodeURIComponent(appOrigin)}`;
+        document.body.appendChild(iframe);
       });
     } else {
       return true;
     }
   }
   // iframe加载完成后，发送初始化配置
-  async initConfig(that: WalletManager): Promise<boolean> {
+  async initConfig(that: WalletManager, timeoutMs = 50000): Promise<boolean> {
     return new Promise((resolve, reject) => {
       const message = {
         type: "init",
@@ -199,7 +219,7 @@ export class WalletManager {
         },
       };
       that
-        .sendMessageToIframe(message, 1000 * 50)
+        .sendMessageToIframe(message, timeoutMs, false)
         .then((response) => {
           if (!response || !response.data || !response.data.data) {
             console.warn("initConfig response is null");
@@ -271,7 +291,6 @@ export class WalletManager {
           //非钱包插件
           return;
         }
-        console.log("debug================listenForWalletLoaded", new Date());
         if (data.type === "walletLoaded") {
           //钱包加载完成
           walletLoadedFlag = true;
@@ -367,6 +386,7 @@ export class WalletManager {
           this.reportWalletFailure("钱包页面加载超时，请检查网络后重试");
           settle(false);
         }, 15000);
+        walletIframe.style.display = new URL(walletPageUrl).searchParams.has("wechatHandoff") ? "none" : "block";
         walletIframe.src = walletPageUrl;
       });
       return this.walletIframeLoadPromise;
@@ -394,7 +414,6 @@ export class WalletManager {
       iframe.id = this.walletIframeId;
 
       iframe.onload = async () => {
-        console.log("debug================onload", new Date());
         settle(true);
       };
       iframe.onerror = (error) => {
@@ -434,6 +453,7 @@ export class WalletManager {
           isolation: isolate;
           transform: translateZ(0);
         `;
+      if (new URL(walletPageUrl).searchParams.has("wechatHandoff")) iframe.style.display = "none";
       iframe.allowFullscreen = true;
       document.body.appendChild(iframe);
     });
@@ -524,7 +544,9 @@ export class WalletManager {
     options = resumed?.options || options;
     const requestOptions: Required<WalletLoginOptions> = {
       needQuickPassword: options.needQuickPassword !== false,
-      loginMethod: options.loginMethod === "phone" || options.loginMethod === "password" ? options.loginMethod : "wechat",
+      loginMethod: options.loginMethod === "phone" || options.loginMethod === "password" || options.loginMethod === "wechat"
+        ? options.loginMethod
+        : this.defaultLoginMethod(),
     };
     if (this.openConnectPromise) {
       if (this.openConnectOptions?.needQuickPassword !== requestOptions.needQuickPassword ||
@@ -554,6 +576,19 @@ export class WalletManager {
     callback?: WechatAuthorizationCallback,
   ): Promise<Account> {
     try {
+      if (!callback && options.loginMethod === "wechat" && this.isWechatH5()) {
+        const choice = await showWechatLogin(this.context.appInfo, () => {
+          if (this.wechatRedirect.hasDeparted()) throw new WalletError("微信授权正在跳转，请稍候");
+          try {
+            window.location.assign(this.wechatRedirect.beginFromDapp(wechatOfficialAppId, options).href);
+          } catch (error) {
+            this.wechatRedirect.cancelDeparture();
+            throw error;
+          }
+        });
+        if (choice === "cancel") throw new WalletError("已取消登录");
+        options = { ...options, loginMethod: "phone" };
+      }
       const err = await this.openWalletForChannel(options, callback);
       if (err) throw err;
       const response = await this.sendMessageToIframe({
@@ -562,10 +597,10 @@ export class WalletManager {
           origin: appOrigin,
           accountInfo: accountInfo || {},
           shouldReturnUserInfo: shouldReturnUserInfo || false,
-          attach: "",
+          attach: callback?.ticket ? JSON.stringify({ wechatHandoff: { ticket: callback.ticket, verifier: callback.verifier, secretKey: callback.secretKey, state: callback.state } }) : "",
           themeColor: this.context.appInfo.themeColor,
           needQuickPassword: options.needQuickPassword !== false,
-          loginMethod: options.loginMethod || "wechat",
+          loginMethod: options.loginMethod || this.defaultLoginMethod(),
         },
       }, walletConnectTimeout);
       if (!response?.data?.data) throw new WalletError("openConnect response is null");
@@ -1026,11 +1061,20 @@ export class WalletManager {
         //非钱包插件
         return;
       }
+      if (message.type === "walletWechatDiagnostic" && message.event === "回调处理失败") {
+        const iframe = document.getElementById(this.walletIframeId) as HTMLIFrameElement | null;
+        if (event.origin === walletOrigin && iframe && event.source === iframe.contentWindow) {
+          console.error("[wechat] 钱包授权回调失败", { code: message.details?.errorCode });
+        }
+        return;
+      }
       if (message.type === "wechatOAuthRedirect") {
         const iframe = document.getElementById(this.walletIframeId) as HTMLIFrameElement | null;
-        if (event.origin !== walletOrigin || !iframe || event.source !== iframe.contentWindow ||
-            !this.openConnectPromise || !this.openConnectOptions ||
-            message.data?.appId !== this.context.appInfo.appId || !event.ports[0]) return;
+        if (event.origin !== walletOrigin || !iframe || event.source !== iframe.contentWindow) return;
+        const appMatches = message.data?.appId === this.context.appInfo.appId;
+        if (!this.openConnectPromise || !this.openConnectOptions || !appMatches || !event.ports[0]) {
+          return;
+        }
         const port = event.ports[0];
         let prepared = false;
         try {
@@ -1040,6 +1084,7 @@ export class WalletManager {
           );
           prepared = true;
           // The DApp navigates itself; a cross-origin iframe cannot reliably navigate top.
+          console.info("[wechat] dapp.redirect_to_wallet", { origin: bridge.origin, path: bridge.pathname });
           window.location.assign(bridge.href);
           port.postMessage({ success: true });
         } catch (reason) {
@@ -1053,7 +1098,6 @@ export class WalletManager {
       if (message.type === "walletLoaded") {
         //钱包加载完成
         if (event.origin !== walletOrigin) {
-          console.log("来源不匹配", event.origin, walletOrigin);
           return;
         }
         const target = this.walletWindow || (document.getElementById(this.walletIframeId) as HTMLIFrameElement | null)?.contentWindow;
@@ -1091,14 +1135,13 @@ export class WalletManager {
   }
 
   private async initCommChannel(): Promise<void> {
-    let iframe = document.getElementById(this.iframeId) as HTMLIFrameElement;
-    if (!iframe) {
-      const initialized = await this.init();
+    if (!this.iframeLoaded || !document.getElementById(this.iframeId)) {
+      const initialized = await this.init(false);
       if (!initialized) {
         throw new WalletError("钱包初始化页面加载失败，请检查网络后重试");
       }
-      iframe = document.getElementById(this.iframeId) as HTMLIFrameElement;
     }
+    const iframe = document.getElementById(this.iframeId) as HTMLIFrameElement;
     // port1转移给iframe
     if (iframe) {
       const message = {
@@ -1106,22 +1149,11 @@ export class WalletManager {
         type: "channelPort1",
       };
       try {
-        let count = 0;
-        while (!this.iframeLoaded) {
-          await new Promise((resolve) => setTimeout(resolve, 100));
-          count++;
-          if (count > 100) {
-            console.warn("iframe加载超时");
-            throw new Error("iframe加载超时");
-          }
-        }
-
         const messageChannel = new MessageChannel();
         iframe.contentWindow?.postMessage(message, walletOrigin, [
           messageChannel.port1,
         ]);
         this.channelPort2 = messageChannel.port2;
-        console.log("initCommChannel success");
       } catch (error) {
         console.warn("initCommChannel error", error);
         this.reportWalletFailure("钱包初始化超时，请检查网络后重试");

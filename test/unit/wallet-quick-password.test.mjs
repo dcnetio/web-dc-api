@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import ts from 'typescript';
+import nacl from 'tweetnacl';
 
 const path = new URL('../../lib/implements/wallet/manager.ts', import.meta.url);
 const source = ts.createSourceFile(path.pathname, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true);
@@ -10,12 +11,61 @@ const code = ts.transpileModule(declaration.getText(source).replace('export clas
   compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS },
 }).outputText;
 const redirectExports = {};
-new Function('exports', ts.transpileModule(readFileSync(new URL('../../lib/common/wechat-redirect.ts', import.meta.url), 'utf8'), {
+const cryptoExports = {};
+new Function('exports', 'require', ts.transpileModule(readFileSync(new URL('../../lib/common/wechat-handoff.ts', import.meta.url), 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS } }).outputText)(cryptoExports, () => nacl);
+new Function('exports', 'require', ts.transpileModule(readFileSync(new URL('../../lib/common/wechat-redirect.ts', import.meta.url), 'utf8'), {
   compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS },
-}).outputText)(redirectExports);
-const Manager = new Function('walletUrl', 'appOrigin', 'appUrl', 'shouldReturnUserInfo', 'walletConnectTimeout', 'WalletError', 'walletOrigin', 'WechatRedirect', 'isIframeOpen', 'walletWindowName', `${code}; return WalletManager;`)(
-  'https://wallet.example', 'https://dapp.example', 'https://dapp.example/app', false, 300000, Error, 'https://wallet.example', redirectExports.WechatRedirect, () => globalThis.__walletIframeMode ?? true, 'walletWindow',
+}).outputText)(redirectExports, () => cryptoExports);
+const Manager = new Function('walletUrl', 'appOrigin', 'appUrl', 'shouldReturnUserInfo', 'walletConnectTimeout', 'WalletError', 'walletOrigin', 'WechatRedirect', 'isIframeOpen', 'walletWindowName', 'showWechatLogin', 'walletIframeOpenFlag', `${code}; return WalletManager;`)(
+  'https://wallet.example', 'https://dapp.example', 'https://dapp.example/app', false, 300000, Error, 'https://wallet.example', redirectExports.WechatRedirect, () => globalThis.__walletIframeMode ?? true, 'walletWindow', (...args) => globalThis.__showWechatLogin(...args), true,
 );
+
+test('the deferred wallet bridge shares loading and retries a failed initialization', async t => {
+  const previousDocument = globalThis.document;
+  t.after(() => { globalThis.document = previousDocument; });
+  let current, loads = 0;
+  globalThis.document = {
+    getElementById: () => current,
+    createElement: () => ({ style: {}, remove: () => { current = undefined; } }),
+    body: { appendChild: iframe => { current = iframe; loads++; } },
+  };
+  const manager = new Manager({ appInfo: { appId: 'app' } });
+  manager.isWechatH5 = () => true;
+  assert.equal(await manager.init(), true);
+  assert.equal(loads, 0);
+  const first = manager.init(false);
+  const second = manager.init(false);
+  assert.equal(loads, 1);
+  current.onerror();
+  assert.deepEqual(await Promise.all([first, second]), [false, false]);
+  assert.equal(current, undefined);
+  manager.initConfig = async () => true;
+  const retry = manager.init(false);
+  current.onload();
+  assert.equal(await retry, true);
+  assert.equal(loads, 2);
+});
+
+test('WeChat H5 opens the wallet with phone login only after choosing other methods', async t => {
+  t.after(() => { delete globalThis.__showWechatLogin; });
+  const manager = new Manager({ appInfo: { appId: 'app' } });
+  manager.isWechatH5 = () => true;
+  let choose;
+  const opened = [];
+  const messages = [];
+  globalThis.__showWechatLogin = () => new Promise(resolve => { choose = resolve; });
+  manager.openWalletForChannel = async options => { opened.push(options); return null; };
+  manager.sendMessageToIframe = async message => {
+    messages.push(message);
+    return { data: { data: { message: { appAccount: 'key' } } } };
+  };
+  const login = manager.openConnect({}, { needQuickPassword: false });
+  assert.deepEqual(opened, []);
+  choose('other');
+  await login;
+  assert.deepEqual(opened, [{ loginMethod: 'phone', needQuickPassword: false }]);
+  assert.equal(messages[0].data.loginMethod, 'phone');
+});
 
 for (const needQuickPassword of [undefined, true, false]) {
   test(`per-call options preserve quick-password policy ${needQuickPassword}`, async () => {
@@ -61,6 +111,25 @@ for (const loginMethod of [undefined, 'wechat', 'phone', 'password']) {
     assert.equal(sent[1].data.loginMethod, loginMethod || 'wechat');
   });
 }
+
+test('ordinary mobile browsers default to phone in the wallet URL and connect message', async t => {
+  t.mock.getter(globalThis.navigator, 'userAgent', () => 'Mozilla iPhone Mobile Safari');
+  const manager = new Manager({ appInfo: { appId: 'app' } });
+  const opened = [];
+  const sent = [];
+  manager.openWalletForChannel = async options => {
+    opened.push(new URL(manager.getWalletPageUrl(options)).searchParams.get('loginMethod'));
+    return null;
+  };
+  manager.sendMessageToIframe = async message => {
+    sent.push(message.data.loginMethod);
+    return { data: { data: { message: { appAccount: 'key' } } } };
+  };
+  await manager.openConnect();
+  await manager.openConnect({}, { loginMethod: 'password' });
+  assert.deepEqual(opened, ['phone', 'password']);
+  assert.deepEqual(sent, ['phone', 'password']);
+});
 
 test('WeChat callback rebuilds the bridge channel while a connection is pending', async () => {
   const manager = new Manager({ appInfo: {} });
@@ -153,7 +222,7 @@ test('top-level authorization accepts only the active wallet iframe and applicat
   manager.openConnectPromise = Promise.resolve();
   manager.openConnectOptions = { needQuickPassword: false, loginMethod: 'wechat' };
   const begins = [];
-  manager.wechatRedirect = { hasDeparted: () => false, begin: (...args) => { begins.push(args); return new URL('https://wallet.example/login?wechatRedirect=1'); } };
+  manager.wechatRedirect = { hasDeparted: () => false, begin: (...args) => { begins.push(args); return new URL('https://wallet.example/redirect?wechatRedirect=1'); } };
   const event = { origin: 'https://wallet.example', source,
     data: { type: 'wechatOAuthRedirect', data: { appId: 'app', authorizationUrl: 'auth', authorizationId: 'state' } },
     ports: [{ postMessage: value => replies.push(value), close() {} }],
@@ -300,7 +369,7 @@ test('failed top-level navigation reports failure, removes pending state and per
   manager.openConnectPromise = Promise.resolve();
   manager.openConnectOptions = { needQuickPassword: false, loginMethod: 'wechat' };
   const authorizationUrl = 'https://open.weixin.qq.com/connect/oauth2/authorize?' + new URLSearchParams({
-    appid: 'wx', redirect_uri: 'https://wallet.example/login?method=wechat', state, scope: 'snsapi_base', response_type: 'code',
+    appid: 'wx', redirect_uri: 'https://wallet.example/redirect', state, scope: 'snsapi_base', response_type: 'code',
   });
   const event = { origin: 'https://wallet.example', source,
     data: { type: 'wechatOAuthRedirect', data: { appId: 'app', authorizationUrl, authorizationId: state } },

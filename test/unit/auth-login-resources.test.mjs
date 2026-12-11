@@ -236,3 +236,22 @@ for (const [name, login] of Object.entries(logins)) {
     assert.equal(state.tokens, 0);
   });
 }
+
+const dappLogins = {
+  'DApp password': auth => auth.accountLogin('test-nft', 'password', '000000', { skipStorageCheck: true }),
+};
+for (const [name, login] of Object.entries(dappLogins)) {
+  test(`${name} login completes without a storage subscription lookup`, async () => {
+    const state = setup();
+    state.auth.context.dcChain.getUserInfoWithAccount = async () => assert.fail('subscription lookup');
+    state.auth.context.dcChain.getBlockHeight = async () => assert.fail('block height lookup');
+    await assert.doesNotReject(async () => {
+      const [result, error] = await login(state.auth);
+      assert.equal(error, null);
+      assert.ok(result);
+    });
+    assert.equal(state.tokens, 1);
+    assert.equal(state.renewals, 0);
+    assert.equal(state.auth.context.dbThreadId, '');
+  });
+}
