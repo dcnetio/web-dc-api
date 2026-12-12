@@ -1,6 +1,6 @@
 import { Key, Query, Batch, Pair, KeyQuery } from 'interface-datastore'  
 import { IDBDatastore } from "datastore-idb";
-import {  QueryExt, QueryResult, Transaction,TxnDatastoreExtended } from '../core/db'  
+import {  QueryExt, QueryResult, Transaction, TransactionCommitCheck, TxnDatastoreExtended } from '../core/db'
 import { AbortOptions } from '@libp2p/interface';
 type AwaitIterable<T> = AsyncIterable<T> | Iterable<T>;  
 
@@ -14,30 +14,30 @@ class IDBDatastoreAdapter implements TxnDatastoreExtended {
       this.txn = null; 
     }  
   
-    // 修改 queryKeys 的实现  
-    async *queryKeys(  
-      query: KeyQuery,  
-      options?: AbortOptions  
-    ): AsyncGenerator<Key> {  
-      const { filters = [], prefix } = query;  
-      const q = { prefix } as Query;
-      for await (const { key } of this.store.query(q)) {  
-        let match = true;  
-        
-        // 应用所有过滤器  
-        for (const filter of filters) {  
-          if (!filter(key)) {  
-            match = false;  
-            break;  
-          }  
-        }  
-  
-        if (match) {  
-          yield key;  
-        }  
-      }  
-    }  
-  
+    async *queryKeys(
+      query: KeyQuery,
+      options?: AbortOptions
+    ): AsyncGenerator<Key> {
+      const indexedStore = this.store as unknown as {
+        db?: import('idb').IDBPDatabase;
+        location: string;
+      };
+      if (!indexedStore.db) throw new Error('Datastore needs to be opened');
+      options?.signal?.throwIfAborted();
+      const storedKeys = await indexedStore.db.getAllKeys(indexedStore.location);
+      let keys = storedKeys
+        .filter((key) => query.prefix == null || key.toString().startsWith(query.prefix))
+        .map((key) => new Key(key.toString()));
+      for (const filter of query.filters || []) keys = keys.filter(filter);
+      for (const order of query.orders || []) keys.sort(order);
+      const offset = query.offset || 0;
+      const selected = keys.slice(offset, query.limit == null ? undefined : offset + query.limit);
+      for (const key of selected) {
+        options?.signal?.throwIfAborted();
+        yield key;
+      }
+    }
+
     async *query(
       query: Query,
       options?: AbortOptions
@@ -174,79 +174,109 @@ class IDBDatastoreAdapter implements TxnDatastoreExtended {
   
 
   // 实现 TxnDatastoreExtended 接口的方法  
-  async newTransactionExtended(  
-    
-    readOnly: boolean  
-  ): Promise<Transaction> {  
-    // 保存当前实例的引用
+  async newTransactionExtended(readOnly: boolean): Promise<Transaction> {
     const store = this.store;
-    // 由于 LevelDatastore 不支持原生事务，我们创建一个简单的包装器  
-    const txn: Transaction = {  
-      put: async ( key: Key, value: Uint8Array): Promise<Key> => {  
-        if (readOnly) throw new Error('Transaction is read-only');  
-        await this.store.put(key, value);  
-        return key;  
-      },  
-
-      get: async ( key: Key): Promise<Uint8Array> => {  
-        return this.store.get(key);  
-      },  
-
-      has: async ( key: Key): Promise<boolean> => {  
-        return this.store.has(key);  
-      },  
-
-      delete: async ( key: Key): Promise<void> => {  
-        if (readOnly) throw new Error('Transaction is read-only');  
-        await this.store.delete(key);  
-        return  ;
-      },  
-
-      query: async function*( q: Query): AsyncIterable<QueryResult> {  
-        for await (const entry of store.query(q)) {  
-          yield {  
-            key: entry.key.toString(),  
-            value: entry.value,  
-            size: entry.value.length  
-          };  
-        }  
-      }.bind(this),  
-
-      queryExtended: async function*( q: QueryExt): AsyncIterable<QueryResult> {  
-        const { prefix, filters = [] } = q;  
-        const queryOptions: Query = {};
-        if (prefix !== undefined) {
-          queryOptions.prefix = prefix;
+    // datastore-idb's public batch method swallows transaction failures.
+    // Use its existing IDB connection so failed commits remain observable.
+    const indexedStore = store as unknown as {
+      db?: import('idb').IDBPDatabase;
+      location: string;
+    };
+    const changes = new Map<string, Uint8Array | null>();
+    let finished = false;
+    const assertWritable = () => {
+      if (finished) throw new Error('Transaction is closed');
+      if (readOnly) throw new Error('Transaction is read-only');
+    };
+    const queryEntries = async function* (query: Query): AsyncGenerator<Pair> {
+      if (changes.size === 0) {
+        yield* store.query(query);
+        return;
+      }
+      const entries = new Map<string, Pair>();
+      for await (const entry of store.query({ prefix: query.prefix })) {
+        entries.set(entry.key.toString(), entry);
+      }
+      for (const [path, value] of changes) {
+        if (value === null) entries.delete(path);
+        else if (!query.prefix || path.startsWith(query.prefix)) {
+          entries.set(path, { key: new Key(path), value });
         }
-        for await (const entry of store.query(queryOptions)) {  
-          let match = true;  
-          for (const filter of filters) {  
-            if (!filter(entry)) {  
-              match = false;  
-              break;  
-            }  
-          }  
-          if (match) {  
-            yield {  
-              key: entry.key.toString(),  
-              value: entry.value,  
-              size: entry.value.length  
-            };  
-          }  
-        }  
-      }.bind(this),  
-
-      commit: async (): Promise<void> => {  
-        // 由于没有实际的事务支持，这里是一个空操作  
-        return Promise.resolve();  
-      } , 
-      discard: async (): Promise<void> => {  
-        // 由于没有实际的事务支持，这里是一个空操作  
-        return Promise.resolve();  
-      } 
-    };  
-
-    return txn; 
+      }
+      let values = Array.from(entries.values());
+      for (const filter of query.filters || []) values = values.filter(filter);
+      if (query.orders?.length) {
+        values.sort((a, b) => {
+          for (const order of query.orders!) {
+            const compared = order(a, b);
+            if (compared) return compared;
+          }
+          return 0;
+        });
+      }
+      const offset = query.offset || 0;
+      yield* values.slice(offset, query.limit == null ? undefined : offset + query.limit);
+    };
+    const queryExtended = async function* (query: QueryExt): AsyncIterable<QueryResult> {
+      for await (const entry of queryEntries(query as Query)) {
+        yield { key: entry.key.toString(), value: entry.value, size: entry.value.length };
+      }
+    };
+    return {
+      put: async (key: Key, value: Uint8Array): Promise<Key> => {
+        assertWritable();
+        changes.set(key.toString(), value);
+        return key;
+      },
+      get: async (key: Key): Promise<Uint8Array | undefined> => {
+        const path = key.toString();
+        if (changes.has(path)) {
+          const value = changes.get(path);
+          if (value === null) {
+            throw Object.assign(new Error('Key not found'), { code: 'ERR_NOT_FOUND' });
+          }
+          return value;
+        }
+        return store.get(key);
+      },
+      has: async (key: Key): Promise<boolean> => {
+        const path = key.toString();
+        return changes.has(path) ? changes.get(path) !== null : store.has(key);
+      },
+      delete: async (key: Key): Promise<void> => {
+        assertWritable();
+        changes.set(key.toString(), null);
+      },
+      query: queryExtended,
+      queryExtended,
+      commit: async (check?: TransactionCommitCheck): Promise<void> => {
+        if (finished) throw new Error('Transaction is closed');
+        if (changes.size > 0 || check) {
+          if (!indexedStore.db) throw new Error('Datastore needs to be opened');
+          const tx = indexedStore.db.transaction(indexedStore.location, 'readwrite');
+          const completed = tx.done;
+          try {
+            if (check) {
+              const stored = await tx.store.get(check.key.toString());
+              check.validate(stored);
+            }
+            const operations = Array.from(changes, async ([path, value]) =>
+              value === null ? tx.store.delete(path) : tx.store.put(value, path));
+            await Promise.all([...operations, completed]);
+          } catch (error) {
+            try { tx.abort(); } catch { /* The failed transaction may already be closed. */ }
+            await completed.catch(() => undefined);
+            throw error;
+          }
+        }
+        finished = true;
+        changes.clear();
+      },
+      discard: (): void => {
+        finished = true;
+        changes.clear();
+      },
+    };
   }  
 }  
 

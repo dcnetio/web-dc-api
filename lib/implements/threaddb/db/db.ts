@@ -98,6 +98,7 @@ export class DB implements App, IDB {
   public collections: Map<string, Collection> = new Map();
   public localEventsBus: LocalEventsBus | null = null;
   private webLock: string;
+  private reductionQueue?: Promise<void>;
 
   constructor(
     datastore: TxnDatastoreExtended,
@@ -270,7 +271,7 @@ export class DB implements App, IDB {
       await collection.addIndex(index);
     }
     //保存集合配置到数据存储
-    this.saveCollection(collection);
+    await this.saveCollection(collection);
     return collection;
   }
 
@@ -388,35 +389,37 @@ export class DB implements App, IDB {
   async close(): Promise<void> {}
 
   async reduce(events: Event[]): Promise<void> {
-    try {
-      // 调用事件编解码器的 reduce 方法获取处理结果
-      const codecActions = await this.eventcodec.reduce(
-        events,
-        this.datastore,
-        baseKey,
-        this.defaultIndexFunc()
-      );
-      
-
-      // 创建 actions 数组并映射处理结果
-      const actions: Action[] = codecActions.map((ca) => {
-        // 返回转换后的 Action 对象
-        return {
-          collectionName: ca.collection,
-          type: ca.type,
-          instanceID: ca.instanceID,
-        };
-      });
-
-      // 通知状态变更
-      this.notifyStateChanged(actions);
-    } catch (err) {
-      throw new Error(
-        `Error reducing events: ${
-          err instanceof Error ? err.message : String(err)
-        }`
-      );
-    }
+    const apply = async () => {
+      try {
+        const codecActions = await this.eventcodec.reduce(
+          events,
+          this.datastore,
+          baseKey,
+          this.defaultIndexFunc()
+        );
+        const actions: Action[] = codecActions.map((action) => ({
+          collectionName: action.collection,
+          type: action.type,
+          instanceID: action.instanceID,
+        }));
+        this.notifyStateChanged(actions);
+      } catch (error) {
+        throw new Error(
+          `Error reducing events: ${error instanceof Error ? error.message : String(error)}`
+        );
+      }
+    };
+    const run = () => {
+      if (typeof navigator !== "undefined" && navigator.locks?.request) {
+        return navigator.locks.request(this.webLock, apply);
+      }
+      return apply();
+    };
+    const queued = (this.reductionQueue || Promise.resolve())
+      .catch(() => undefined)
+      .then(run);
+    this.reductionQueue = queued;
+    await queued;
   }
 
   /**
@@ -478,10 +481,7 @@ export class DB implements App, IDB {
   }
 
   async dispatch(events: Event[]): Promise<void> {
-    // 实现事件分发逻辑
-    for (const event of events) {
-      await this.reduce([event]);
-    }
+    await this.reduce(events);
   }
 
   async validateNetRecordBody(
@@ -508,44 +508,56 @@ export class DB implements App, IDB {
     }
   }
 
-  async handleNetRecord(
-    rec: IThreadRecord,
+  async handleNetRecord(rec: IThreadRecord, key: ThreadKey): Promise<Error | undefined> {
+    return this.handleNetRecords([rec], key);
+  }
+
+  async handleNetRecords(
+    records: IThreadRecord[],
     key: ThreadKey
   ): Promise<Error | undefined> {
-    let event: any;
-    try {
-      if (!this.connector) {
-        return new Error("no connector");
-      }
-      // 从记录中解码事件
-      event = await threadEvent.EventFromRecord(
-        this.connector?.net.bstore,
-        rec.value()
-      );
-    } catch (err) {
-      // 如果解码失败，尝试从块中获取事件
+    const decodedEvents: Event[] = [];
+    for (const rec of records) {
+      let event: any;
       try {
-        const block = await this.getBlockWithRetry(rec.value());
-        event = await threadEvent.EventFromNode(block);
-      } catch (blockErr) {
-        return blockErr as Error;
+        if (!this.connector) {
+          return new Error("no connector");
+        }
+        // 从记录中解码事件
+        event = await threadEvent.EventFromRecord(
+          this.connector?.net.bstore,
+          rec.value()
+        );
+      } catch (err) {
+        // 如果解码失败，尝试从块中获取事件
+        try {
+          const block = await this.getBlockWithRetry(rec.value());
+          event = await threadEvent.EventFromNode(block);
+        } catch (blockErr) {
+          return blockErr as Error;
+        }
+      }
+      try {
+        // 获取事件的主体
+        const body = await event.getBody(this.connector?.net.bstore, key.read());
+
+        // 从字节数据中解码事件
+        const events = await this.eventcodec.eventsFromBytes(body.rawData());
+
+        // 分发事件
+        decodedEvents.push(...events);
+      } catch (err) {
+        return new Error(
+          `error when processing event: ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
       }
     }
     try {
-      // 获取事件的主体
-      const body = await event.getBody(this.connector?.net, key.read());
-
-      // 从字节数据中解码事件
-      const events = await this.eventcodec.eventsFromBytes(body.rawData());
-
-      // 分发事件
-      await this.dispatch(events);
-    } catch (err) {
-      return new Error(
-        `error when processing event: ${
-          err instanceof Error ? err.message : String(err)
-        }`
-      );
+      await this.dispatch(decodedEvents);
+    } catch (error) {
+      return error as Error;
     }
     return;
   }

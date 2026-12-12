@@ -420,7 +420,7 @@ export class DBGrpcClient {
 
         result[logId] = {
           records: sortedRecords,
-          counter: (logInfo.log?.counter as number) || 0,
+          counter: Number(logInfo.log?.counter?.toString() || 0),
         };
 
         // 每处理完一个日志，让出控制权
@@ -435,7 +435,7 @@ export class DBGrpcClient {
 
   /**
    * 根据链表结构排序记录
-   * 确保第二个记录的 prevID() 等于第一个记录的 blockID()，以此类推
+   * 确保第二个记录的 prevID() 等于第一个记录的 cid()，以此类推
    */
   private async sortRecordsChain(records: IRecord[]): Promise<IRecord[]> {
     if (records.length <= 1) {
@@ -449,7 +449,7 @@ export class DBGrpcClient {
 
     // 建立双向映射：blockID -> record 和 prevID -> record
     for (const record of records) {
-      const blockId = record.blockID().toString();
+      const blockId = record.cid().toString();
       recordMap.set(blockId, record);
 
       const prevId = record.prevID();
@@ -481,10 +481,10 @@ export class DBGrpcClient {
 
     while (
       currentRecord &&
-      !processed.has(currentRecord.blockID().toString())
+      !processed.has(currentRecord.cid().toString())
     ) {
       sorted.push(currentRecord);
-      const currentBlockId = currentRecord.blockID().toString();
+      const currentBlockId = currentRecord.cid().toString();
       processed.add(currentBlockId);
       processedCount++;
 
@@ -497,26 +497,15 @@ export class DBGrpcClient {
       const nextRecord = prevToRecordMap.get(currentBlockId);
 
       // 如果找到了下一个记录且未处理过，继续
-      if (nextRecord && !processed.has(nextRecord.blockID().toString())) {
+      if (nextRecord && !processed.has(nextRecord.cid().toString())) {
         currentRecord = nextRecord;
       } else {
         currentRecord = null;
       }
     }
 
-    // 检查是否所有记录都被处理了
     if (sorted.length !== records.length) {
-      console.warn(
-        `Chain sorting incomplete: sorted ${sorted.length}/${records.length} records. ` +
-          "Some records may not form a continuous chain.",
-      );
-
-      // 将未处理的记录追加到末尾
-      for (const record of records) {
-        if (!processed.has(record.blockID().toString())) {
-          sorted.push(record);
-        }
-      }
+      throw new Error("Peer returned a disconnected database record chain");
     }
 
     return sorted;

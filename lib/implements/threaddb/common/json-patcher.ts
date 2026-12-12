@@ -46,7 +46,8 @@ const DAG_CBOR_CODEC = {
     encode,  
     decode  
   };
-export class JsonPatcher implements EventCodec {  
+export class JsonPatcher implements EventCodec {
+  private lastTimestamp?: bigint;
   private static readonly ENCODER_SETTINGS = {  
     codec: DAG_CBOR_CODEC,  
     hasher: sha256,  
@@ -72,10 +73,16 @@ export class JsonPatcher implements EventCodec {
   ): Promise<ReduceAction[]> {  
     const txn = await store.newTransactionExtended(false);  
     try {  
-      const actions: ReduceAction[] = [];  
+      const actions: ReduceAction[] = [];
+      const batchRevisions = new Map<string, string>();
       for (const rawEvent of this.sortEvents(events)) {  
         const event = await this.parseEvent(rawEvent);  
-        await this.processEvent(event, baseKey, txn, indexFunc);  
+        const documentKey = JSON.stringify([event.collectionName, event.iD]);
+        const timestamp = event.timestamp.toString();
+        await this.processEvent(
+          event, baseKey, txn, indexFunc, batchRevisions.get(documentKey) === timestamp
+        );
+        batchRevisions.set(documentKey, timestamp);
         actions.push({  
           type: event.patch.type,  
           collection: event.collectionName|| 'default',  
@@ -100,7 +107,9 @@ export class JsonPatcher implements EventCodec {
 
   // ==================== 私有方法 ====================  
   private convertActions(actions: Action[]): PatchEvent[] {  
-   const timestamp = BigInt(Date.now() * 1000000 + Math.floor(Math.random() * 1000000));
+    const now = BigInt(Date.now()) * 1000000n + BigInt(Math.floor(Math.random() * 1000000));
+    const timestamp = now > (this.lastTimestamp || 0n) ? now : this.lastTimestamp! + 1n;
+    this.lastTimestamp = timestamp;
     return actions.map(action => ({  
       timestamp: timestamp,
       iD: action.instanceID,  
@@ -170,11 +179,36 @@ export class JsonPatcher implements EventCodec {
     event: PatchEvent,  
     baseKey: Key,  
     txn: Transaction,  
-    indexFunc: IndexFunc  
+    indexFunc: IndexFunc,
+    sameBatchRevision = false
   ): Promise<void> {  
     const recordKey = baseKey.child(new Key(event.collectionName || 'default')).child(new Key(event.iD));  
 
-    const oldData = await txn.get(recordKey).catch(() => undefined);  
+    const readOptional = async (key: Key) => {
+      try {
+        return await txn.get(key);
+      } catch (error: any) {
+        if (error.code === "ERR_NOT_FOUND") return undefined;
+        throw error;
+      }
+    };
+    const oldData = await readOptional(recordKey);
+    const revisionKey = baseKey.parent().child(new Key("event-revisions"))
+      .child(new Key(event.collectionName || "default")).child(new Key(event.iD));
+    const revision = await readOptional(revisionKey);
+    const timestamp = BigInt(event.timestamp.toString());
+    if (timestamp > (this.lastTimestamp || 0n)) this.lastTimestamp = timestamp;
+    if (revision) {
+      const previous = BigInt(new TextDecoder().decode(revision));
+      if (previous > timestamp || (previous === timestamp && !sameBatchRevision)) return;
+    }
+    if (!revision && oldData) {
+      const current = JSON.parse(new TextDecoder().decode(oldData));
+      // Older snapshots only carry _mod, whose sub-millisecond random part
+      // differs from the event timestamp. Compare their millisecond portions.
+      const mod = String(current._mod || "");
+      if (/^[0-9]+$/.test(mod) && BigInt(mod) / 1000000n > timestamp / 1000000n) return;
+    }
     const newData = event.patch.type === CoreActionType.Delete  
       ? undefined   
       : event.patch.jSONPatch;  
@@ -196,6 +230,8 @@ export class JsonPatcher implements EventCodec {
       }
       await txn.put(recordKey, decoded);  
     }  
+    // Persist versions for deletes as well, so retries cannot resurrect them.
+    await txn.put(revisionKey, new TextEncoder().encode(timestamp.toString()));
   }  
 
   private wrapError(err: Error): Error {  

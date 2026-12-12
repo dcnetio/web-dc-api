@@ -2,7 +2,7 @@
 import { Key, Query, QueryFilter,Batch, Pair,Datastore } from 'interface-datastore';  
 import { BaseDatastore } from 'datastore-core';  
 import {  
-  Transaction,
+  Transaction, TransactionCommitCheck,
   QueryExt,
   QueryResult ,
   TxnDatastoreExtended
@@ -171,8 +171,9 @@ class TransformedTransaction implements Transaction {
     return this.txn.has(this.transform.convert(key));  
   }  
 
-  async commit(): Promise<void> {  
-    return this.txn.commit();  
+  async commit(check?: TransactionCommitCheck): Promise<void> {
+    if (!check) return this.txn.commit();
+    return this.txn.commit({ ...check, key: this.transform.convert(check.key) });
   }  
 
   discard(): void {  

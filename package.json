@@ -79,7 +79,7 @@
     "multiformats": "^13.3.2",
     "protobufjs": "^7.5.0",
     "tweetnacl": "^1.0.3",
-    "uint8arrays": "^5.1.0",
+    "uint8arrays": "^6.1.1",
     "ulid": "^2.3.0",
     "vite-plugin-node-polyfills": "^0.26.0"
   },

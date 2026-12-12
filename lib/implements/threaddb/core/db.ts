@@ -189,13 +189,18 @@ export interface QueryResult {
     seekPrefix?: string;  
   }  
 
-export  interface Transaction {  
-    put( key: Key, value: Uint8Array): Promise<Key>;  
-    delete( key: Key): Promise<void>;  
-    get( key: Key): Promise<Uint8Array|undefined>;  
-    has( key: Key): Promise<boolean>;  
-    commit(): Promise<void>;  
-    discard(): void;  
+export interface TransactionCommitCheck {
+    key: Key;
+    validate(stored?: Uint8Array): void;
+}
+
+export  interface Transaction {
+    put( key: Key, value: Uint8Array): Promise<Key>;
+    delete( key: Key): Promise<void>;
+    get( key: Key): Promise<Uint8Array|undefined>;
+    has( key: Key): Promise<boolean>;
+    commit(check?: TransactionCommitCheck): Promise<void>;
+    discard(): void;
     query( q: Query): AsyncIterable<QueryResult>;  
     queryExtended( q: QueryExt): AsyncIterable<QueryResult>;  
   } 

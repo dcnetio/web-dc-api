@@ -1,7 +1,7 @@
 import { PeerId } from "@libp2p/interface";
 import { multiaddr, Multiaddr as TMultiaddr } from "@multiformats/multiaddr";
 import { ThreadID } from "@textile/threads-id";
-import { peerIdFromPrivateKey, peerIdFromString } from "@libp2p/peer-id";
+import { peerIdFromPrivateKey, peerIdFromPublicKey, peerIdFromString } from "@libp2p/peer-id";
 import { Key } from "interface-datastore";
 import { DB as ThreadDb } from "./db/db";
 import { Errors, Transaction } from "./core/db";
@@ -227,15 +227,15 @@ export class DBManager {
     // Query for existing databases
     console.log("manager: loading dbs");
     try {
-      const q = { prefix: dsManagerBaseKey.toString(), keysOnly: true };
-      const results = this.store.query(q);
+      const q = { prefix: dsManagerBaseKey.toString() };
+      const results = this.store.queryKeys(q);
       // Create a map to track loaded databases and prevent duplicates
       const loaded = new Map<string, boolean>();
       // Process each result
       for await (const result of results) {
         try {
           // Parse the key to extract thread ID
-          const parts = result.key.toString().split("/");
+          const parts = result.toString().split("/");
           if (parts.length < 3) {
             continue;
           }
@@ -293,29 +293,40 @@ export class DBManager {
    */
   async getLogKey(tid: ThreadID): Promise<Ed25519PrivKey> {
     const storageKey = `${this.storagePrefix}_${tid.toString()}_logkey`;
-
+    const key = new Key(storageKey);
     try {
-      // Try to get existing key from localStorage
-      const storedBytes = await this.store.get(new Key(storageKey));
-      if (storedBytes) {
-        const key = Ed25519PrivKey.fromString(
-          uint8ArrayToHex(storedBytes)
-        );
-        return key;
-      } else {
-        // Create new key if none exists
-        const key = await this.newLogKey();
-        this.store.put(new Key(storageKey), key.raw);
-        return key;
+      const storedBytes = await this.store.get(key);
+      if (storedBytes) return Ed25519PrivKey.fromString(uint8ArrayToHex(storedBytes));
+    } catch (error: any) {
+      if (error?.code !== "ERR_NOT_FOUND") {
+        throw new Error(`Failed to get/create log key: ${error}`);
       }
-    } catch (err: any) {
-      if (err.code === "ERR_NOT_FOUND") {
-        // Create new key if none exists
-        const key = await this.newLogKey();
-        this.store.put(new Key(storageKey), key.raw);
-        return key;
+    }
+
+    const generated = await this.newLogKey();
+    const txn = await this.store.newTransactionExtended(false);
+    try {
+      await txn.put(key, generated.raw);
+      await txn.commit({
+        key,
+        validate: (stored?: Uint8Array) => {
+          if (stored) {
+            throw Object.assign(new Error("Database log key was created concurrently"), { code: "KEY_EXISTS" });
+          }
+        },
+      });
+      return generated;
+    } catch (error: any) {
+      txn.discard();
+      if (error?.code !== "KEY_EXISTS") {
+        throw new Error(`Failed to get/create log key: ${error}`);
       }
-      throw new Error(`Failed to get/create log key: ${err}`);
+      try {
+        const storedBytes = await this.store.get(key);
+        return Ed25519PrivKey.fromString(uint8ArrayToHex(storedBytes));
+      } catch (readError: any) {
+        throw new Error(`Failed to load concurrently created log key: ${readError}`);
+      }
     }
   }
 
@@ -440,11 +451,7 @@ export class DBManager {
       return db;
     }
 
-    await this.network.addThread(addr, {
-      token: opts.token,
-      logKey: opts.logKey,
-      threadKey: key,
-    });
+    const reusedThread = await this.attachSnapshotThread(addr, key, opts);
 
     const collections = opts.collections || [];
     const name = opts.name || "";
@@ -459,7 +466,13 @@ export class DBManager {
     if (err) {
       throw new Error(`wrapping db: ${err.message}`);
     }
-    const db = await ThreadDb.newDB(store, this.network, id, dbOpts);
+    const db = await ThreadDb.newDB(store, this.network, id,
+      reusedThread ? { ...dbOpts, collections: [] } : dbOpts);
+    if (reusedThread) {
+      for (const config of dbOpts.collections || []) {
+        if (!db.collections.has(config.name)) await db.newCollection(config);
+      }
+    }
 
     this.dbs.set(id.toString(), db);
 
@@ -622,19 +635,12 @@ export class DBManager {
       block: block,
     };
 
-    // Delete existing database if it exists
-    try {
-      await this.deleteDB(tID, true);
-    } catch (err: any) {
-      // Ignore specific errors
-      if (
-        err !== Errors.ErrDBNotFound &&
-        err !== Errors.ErrThreadNotFound &&
-        err?.message !== Errors.ErrDBNotFound.message &&
-        err?.message !== Errors.ErrThreadNotFound.message
-      ) {
-        throw err;
-      }
+    if (this.dbs.has(tID.toString())) {
+      const existing = await this.network.getThread(tID);
+      if (existing.key?.toString() !== threadKey.toString()) throw new Error("Database key mismatch");
+      if (block) await this.network.pullThread(tID, pullThreadBackgroundTimeout, {});
+      else await this.pullThreadBackground(tID);
+      return;
     }
     if (this.dc.dcNodeClient == null) {
       throw Errors.ErrNoDcNodeClient;
@@ -663,6 +669,26 @@ export class DBManager {
       threadKey,
       dbOpts
     );
+  }
+
+  /** Attach an existing writer when a snapshot is opened over a local thread. */
+  private async attachSnapshotThread(addr: ThreadMuliaddr, key: ThreadKey, opts: NewOptions): Promise<boolean> {
+    try {
+      await this.network.addThread(addr, { threadKey: key, logKey: opts.logKey, token: opts.token });
+      return false;
+    } catch (error) {
+      if (!(error instanceof Error) || !/(?:^|: )(?:log (?:already )?exists|thread (?:already )?exists)$/i.test(error.message)) throw error;
+      const existing = await this.network.getThread(addr.id, { token: opts.token });
+      if (existing.key?.toString() !== key.toString()) throw new Error("Database key mismatch");
+      const writer = opts.logKey;
+      if (writer) {
+        const hasPrivateKey = writer instanceof Ed25519PrivKey;
+        const lid = hasPrivateKey ? peerIdFromPrivateKey(writer) : peerIdFromPublicKey(writer);
+        const log = existing.logs.find(entry => entry.id.toString() === lid.toString());
+        if (!log || (hasPrivateKey && !log.privKey)) throw error;
+      }
+      return true;
+    }
   }
 
   /**
@@ -701,40 +727,7 @@ export class DBManager {
     if (key.defined() && !key.canRead()) {
       throw Errors.ErrThreadReadKeyRequired;
     }
-    // 添加线程到网络
-    console.debug(`manager: adding thread to net ${id}`);
-    try {
-      await this.network.addThread(addr, {
-        threadKey: key,
-        logKey: opts.logKey,
-        token: opts.token,
-      });
-    } catch (err: any) {
-      if (err.message && (err.message.includes("Log exists") || err.message.includes("thread already exists"))) {
-        console.warn("manager: thread log already exists, safely clearing local states first...");
-        try {
-          await this.network.deleteThread(id);
-        } catch (delNetErr) {
-          console.warn(`Failed to delete thread from network: ${delNetErr}`);
-        }
-        try {
-          await this.deleteThreadNamespace(id);
-        } catch (delNamespaceErr) {
-          console.warn(`Failed to clear thread namespace: ${delNamespaceErr}`);
-        }
-        
-        // 清理完成后重试添加
-        console.debug(`manager: re-adding thread to net ${id}`);
-        await this.network.addThread(addr, {
-          threadKey: key,
-          logKey: opts.logKey,
-          token: opts.token,
-        });
-      } else {
-        throw err;
-      }
-    }
-    console.debug(`manager: added thread to net ${id}`);
+    const reusedThread = await this.attachSnapshotThread(addr, key, opts);
 
     // 包装数据库
     let store: TxnDatastoreExtended;
@@ -761,7 +754,15 @@ export class DBManager {
     // 创建新数据库
     let db: ThreadDb;
     try {
-      db = await ThreadDb.newDB(store, this.network, id, dbOpts);
+      if (reusedThread) {
+        // Reopen the stored schemas before installing only the missing ones.
+        db = await ThreadDb.newDB(store, this.network, id, { ...dbOpts, collections: [] });
+        for (const config of dbOpts.collections || []) {
+          if (!db.collections.has(config.name)) await db.newCollection(config);
+        }
+      } else {
+        db = await ThreadDb.newDB(store, this.network, id, dbOpts);
+      }
     } catch (err: any) {
       console.error(`🚨 Fatal error during database preload: ${err instanceof Error ? err.message : err}`);
       throw err;
@@ -796,6 +797,7 @@ export class DBManager {
       const pbLogs: net_pb.pb.Log[] = [];
 
       for (const log of logs) {
+        if (!log.trim()) continue;
         try {
           // 解码 multibase 格式
           const data = multibaseDecode(log);
@@ -818,24 +820,23 @@ export class DBManager {
           pbLogs.push(pbLog);
         } catch (err: any) {
       console.error(`🚨 Fatal error during database preload: ${err instanceof Error ? err.message : err}`);
-          // 忽略错误，继续处理
-          continue;
+          throw err;
         }
       }
 
-      // 预加载日志
-      await this.network.preLoadLogs(id, pbLogs);
-
-      // 导入数据库状态
+      // Publish snapshot heads only after every document and index has committed.
       await this.importDBStateFromReader(id, lineReader, readKey);
+      await this.network.preLoadLogs(id, pbLogs);
 
     } catch (err: any) {
       console.error(`🚨 Fatal error during database preload: ${err instanceof Error ? err.message : err}`);
-      // 回滚数据库状态: 若执行过程中发生数据导入失败，应当彻底清理残留的Thread记录（置为 true）
+      // Another tab may already be using this thread. Preserve its history
+      // and the committed rows so an interrupted import can be retried.
+      this.dbs.delete(id.toString());
       try {
-        await this.deleteDB(id, true);
-      } catch (rollbackErr) {
-        console.warn(`Failed to rollback db ${id}: ${rollbackErr}`);
+        await db.close();
+      } catch (closeError) {
+        console.warn(`Failed to close incomplete db ${id}: ${closeError}`);
       }
       throw err;
     }
@@ -964,184 +965,101 @@ export class DBManager {
     lineReader: LineReader,
     readKey: SymmetricKey
   ): Promise<void> {
-    console.debug("manager: importing db state from reader");
+    const db = this.dbs.get(id.toString());
+    if (!db) throw Errors.ErrDBNotFound;
 
-    // 检查数据库是否存在
-    let db: ThreadDb | undefined;
-    // await this.lock.acquire('dbs', async () => {
-    db = this.dbs.get(id.toString());
-    // });
-
-    if (!db) {
-      throw Errors.ErrDBNotFound;
-    }
-
-    // 获取索引函数
-    const indexFunc = db.defaultIndexFunc();
-
-    // 设置行读取
-    let done = false;
-    let line: string | null = "";
-    while (true) {
-      line = await lineReader.readLine();
-      if (!line) break;
-      line = line.trim();
-      if (!line) continue;
-      // 创建事务
-      let txn: Transaction;
-      try {
-        txn = await db.datastore.newTransactionExtended(false);
-      } catch (err: any) {
-      console.error(`🚨 Fatal error during database preload: ${err instanceof Error ? err.message : err}`);
-        throw new Error(
-          `创建事务错误: ${err instanceof Error ? err.message : String(err)}`
-        );
-      }
-
-      try {
-        // 解析键值对
+    const apply = async () => {
+      const indexFunc = db.defaultIndexFunc();
+      const pendingHeads: string[] = [];
+      const pendingRevisions: { key: Key; value: Uint8Array }[] = [];
+      const preservedDocuments = new Set<string>();
+      while (true) {
+        const row = await lineReader.readLine();
+        if (row === null) break;
+        const line = row.trim();
+        if (!line) continue;
         const kv = line.split("|");
-        if (kv.length !== 2) {
-          await txn.discard();
-          throw new Error("无效的记录格式");
+        if (kv.length !== 2) throw new Error("Invalid snapshot record");
+        const [path, encoded] = kv;
+        const encrypted = multibaseDecode(encoded || "");
+        // A failed decryption must keep the snapshot incomplete and retryable.
+        const value = readKey ? await readKey.decrypt(encrypted) : encrypted;
+        if (path === "loginfo" || path === "/loginfo") {
+          const logs = JSON.parse(new TextDecoder().decode(value));
+          if (!Array.isArray(logs)) throw new Error("Invalid snapshot log info");
+          for (const log of logs) {
+            if (log.lid && log.head?.id) pendingHeads.push(log.head.id);
+          }
+          continue;
         }
 
-        const key = kv[0];
-        const mValue = kv[1] || "";
-
-        // 使用multibase解码值
-        let encValue: Uint8Array;
+        const setKey = new Key(path || "");
+        // Snapshot revisions follow documents even when the stream orders
+        // them first. Local revisions always take precedence during import.
+        if (path.startsWith("/db/event-revisions/")) {
+          pendingRevisions.push({ key: setKey, value });
+          continue;
+        }
+        const parts = path.split("/");
+        const collection = parts.length === 5 && parts[1] === "db" && parts[2] === "collection"
+          ? parts[3] : undefined;
+        const revisionKey = collection
+          ? new Key(`/db/event-revisions/${collection}/${parts[4]}`) : undefined;
+        const txn = await db.datastore.newTransactionExtended(false);
         try {
-          const decoded = multibaseDecode(mValue);
-          encValue = decoded;
-        } catch (err: any) {
-      console.error(`🚨 Fatal error during database preload: ${err instanceof Error ? err.message : err}`);
-          await txn.discard();
-          throw new Error(
-            `multibase解码失败: ${
-              err instanceof Error ? err.message : String(err)
-            }`
-          );
-        }
-
-        // 如有需要解密记录
-        let decValue = encValue;
-        if (readKey) {
-          try {
-            decValue = await readKey.decrypt(encValue);
-          } catch (err: any) {
-      console.error(`🚨 Fatal error during database preload at decrypting value for key ${key}: ${err instanceof Error ? err.message : err}. key hex length: ${encValue.length}`);
-            console.error(`🚨 Decrypt failed for key ${key}. encValue length: ${encValue.length}. raw mValue: ${mValue}. Skipping this record.`);
+          if (await txn.has(setKey) || (revisionKey && await txn.has(revisionKey))) {
+            preservedDocuments.add(setKey.toString());
             await txn.discard();
             continue;
           }
-        }
-
-        if (key === "loginfo" || key === "/loginfo") {
-          try {
-            const strLogInfo = new TextDecoder().decode(decValue);
-            console.log("💡 [importDBStateFromReader] 成功解析到 loginfo 标记:", strLogInfo);
-            const parsedLogs = JSON.parse(strLogInfo);
-            for (const logItem of parsedLogs) {
-               if (logItem.lid && logItem.head && logItem.head.id) {
-                 const cidStr = logItem.head.id;
-                 console.log(`💡 [importDBStateFromReader] 注册免拉标记: lid=${logItem.lid} head=${cidStr} counter=${logItem.head.counter}`);
-                 
-                 // 1. 写入预加载的免拉标记
-                 await (this.network as any).logstore.metadata.putBool(
-                   id,
-                   `/preloaded_head/${cidStr}`,
-                   true
-                 );
-               }
-            }
-            await txn.discard();
-            continue; // 跳过后续 DB 写入，直接读取下一行
-          } catch (e: any) {
-            console.warn("⚠️ [importDBStateFromReader] 解析 loginfo JSON 失败: " + e.message);
-            await txn.discard();
-            continue;
-          }
-        }
-        
-        // 创建数据存储键
-        const setKey = new Key(key || "");
-
-        // 检查键是否已存在
-        try {
-          const exists = await txn.has(setKey);
-          if (exists) {
-            await txn.discard();
-            continue; // 跳过此记录
-          }
-        } catch (err: any) {
-      console.error(`🚨 Fatal error during database preload: ${err instanceof Error ? err.message : err}`);
+          await txn.put(setKey, value);
+          if (collection) await indexFunc(collection, setKey, txn, undefined, value);
+          await txn.commit({
+            key: revisionKey || setKey,
+            validate(stored) {
+              if (stored) {
+                const error = new Error("Snapshot row changed during import");
+                (error as any).code = "SNAPSHOT_CONFLICT";
+                throw error;
+              }
+            },
+          });
+        } catch (error: any) {
           await txn.discard();
-          throw new Error(
-            `检查键存在性失败: ${
-              err instanceof Error ? err.message : String(err)
-            }`
-          );
+          if (error.code !== "SNAPSHOT_CONFLICT") throw error;
+          preservedDocuments.add(setKey.toString());
         }
-
-        // 存储值
-        try {
-          await txn.put(setKey, decValue);
-        } catch (err: any) {
-      console.error(`🚨 Fatal error during database preload: ${err instanceof Error ? err.message : err}`);
-          await txn.discard();
-          throw new Error(
-            `存储值失败: ${err instanceof Error ? err.message : String(err)}`
-          );
-        }
-
-        // 解析键值对所属的集合名称（仅处理业务文档记录：/db/collection/<集合名>/<文档ID>）
-        const parts = key?.split("/");
-        
-        let collection: string | null = null;
-        // 过滤掉索引记录（_index开头）、系统变量（长度小于5）以及非业务集合的记录
-        if (parts && parts.length === 5 && parts[1] === "db" && parts[2] === "collection") {
-          collection = parts[3] || "";
-        }
-
-        // 仅在找到了疑似集合名称时尝试应用索引
-        if (collection) {
-          try {
-            await indexFunc(collection, setKey, txn, undefined, decValue);
-          } catch (err: any) {
-            // 如果是因为集合不存在（例如由于该键实际属于DB元数据或非文档记录），则安全跳过它，防止奔溃
-            if (err && err.message && (err.message.includes("not found") || err.message.toLowerCase().includes("collection"))) {
-              // 属于正常的内部索引记录或系统级变量，静默忽略以避免控制台日志刷屏
-            } else {
-              await txn.discard();
-              throw new Error(
-                `应用索引失败: ${err instanceof Error ? err.message : String(err)}`
-              );
-            }
-          }
-        }
-
-        // 提交事务
-        try {
-          await txn.commit();
-        } catch (err: any) {
-      console.error(`🚨 Fatal error during database preload: ${err instanceof Error ? err.message : err}`);
-          await txn.discard();
-          throw new Error(
-            `提交事务失败: ${err instanceof Error ? err.message : String(err)}`
-          );
-        }
-      } catch (err: any) {
-      console.error(`🚨 Fatal error during database preload: ${err instanceof Error ? err.message : err}`);
-        // 确保在任何失败时丢弃事务
-        try {
-          await txn.discard();
-        } catch {
-          // 忽略丢弃时的错误
-        }
-        throw err;
       }
+
+      for (const { key, value } of pendingRevisions) {
+        const documentKey = key.toString().replace("/db/event-revisions/", "/db/collection/");
+        if (preservedDocuments.has(documentKey)) continue;
+        const txn = await db.datastore.newTransactionExtended(false);
+        try {
+          await txn.put(key, value);
+          await txn.commit({
+            key,
+            validate(stored) {
+              if (stored) {
+                const error = new Error("Local revision takes precedence over snapshot");
+                (error as any).code = "SNAPSHOT_CONFLICT";
+                throw error;
+              }
+            },
+          });
+        } catch (error: any) {
+          await txn.discard();
+          if (error.code !== "SNAPSHOT_CONFLICT") throw error;
+        }
+      }
+      for (const head of pendingHeads) {
+        await (this.network as any).logstore.metadata.putBool(id, `/preloaded_head/${head}`, true);
+      }
+    };
+    if (typeof navigator !== "undefined" && navigator.locks?.request) {
+      return navigator.locks.request(`webLock_db_${id}`, apply);
     }
+    await apply();
   }
 
   /**
@@ -1290,6 +1208,13 @@ export class DBManager {
       const sk = SymmetricKey.fromString(b32Sk);
       const rk = SymmetricKey.fromString(b32Rk);
       const threadKey = new ThreadKey(sk, rk);
+      if (this.dbs.has(tID.toString())) {
+        const existing = await this.network.getThread(tID);
+        if (existing.key?.toString() !== threadKey.toString()) throw new Error("Database key mismatch");
+        if (block) await this.network.pullThread(tID, pullThreadBackgroundTimeout, {});
+        else await this.pullThreadBackground(tID);
+        return null;
+      }
       let connectedFlag = false;
       let connectedConn: Connection | undefined;
       let fullMultiAddr: TMultiaddr | undefined;
@@ -1342,18 +1267,6 @@ export class DBManager {
         fid: fid,
       };
 
-      // Delete existing database if present
-      try {
-        await this.deleteDB(tID, false);
-      } catch (error) {
-        const errMsg = (error as any).message;
-        if (
-          errMsg != Errors.ErrDBNotFound.message &&
-          errMsg != Errors.ErrThreadNotFound.message
-        ) {
-          throw error;
-        }
-      }
       const threadMultiaddr = new ThreadMuliaddr(dbMultiAddr, tID);
       await this.newDBFromAddr(threadMultiaddr, threadKey, dbOpts);
       return null;

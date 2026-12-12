@@ -12,6 +12,8 @@ import { ThreadID } from '@textile/threads-id';
 import type { PeerId } from "@libp2p/interface";
 import { dsLogKey, dsThreadKey, AllowEmptyRestore } from './global';
 
+import { tmetaBase } from './metadata';
+
 const hbBase = new Key('/thread/heads');
 const hbEdge = new Key('/thread/heads:edge');
 type LogHead = {
@@ -53,11 +55,11 @@ export class DsHeadBook implements HeadBook {
         });
     }
 
-    async setHead(tid: ThreadID, pid: PeerId, head: Head): Promise<void> {
-        return this.setHeads(tid, pid, [head]);
+    async setHead(tid: ThreadID, pid: PeerId, head: Head, expected?: Head): Promise<void> {
+        return this.setHeads(tid, pid, [head], expected);
     }
 
-    async setHeads(tid: ThreadID, pid: PeerId, heads: Head[]): Promise<void> {
+    async setHeads(tid: ThreadID, pid: PeerId, heads: Head[], expected?: Head): Promise<void> {
         const txn = await this.ds.newTransactionExtended(false);
         try {
             const key = dsLogKey(tid, pid, hbBase);
@@ -77,10 +79,32 @@ export class DsHeadBook implements HeadBook {
             const serializedRecord = serializeHeadBookRecord(hr);
             const recordBytes = new TextEncoder().encode(serializedRecord);
             await txn.put(key, recordBytes);
+            // Store the existing sequence checkpoint alongside the head. A
+            // failed comparison or quota error must roll both writes back.
+            const next = heads[0];
+            if (expected && heads.length === 1 && next?.id && next.counter > 0 && next.counter % 10000 === 0) {
+                const point = dsLogKey(tid, pid, tmetaBase).child(new Key(String(next.counter)));
+                await txn.put(point, next.id.bytes);
+            }
             await this.invalidateEdge(txn, tid);
-            await txn.commit();
+            await txn.commit(expected ? {
+                key,
+                validate: (stored?: Uint8Array) => {
+                    let current: Head = { counter: 0 };
+                    if (stored) {
+                        const decoded = deserializeHeadBookRecord(new TextDecoder().decode(stored));
+                        current = decoded.heads[0] ?? current;
+                    }
+                    const currentID = current.id?.toString();
+                    const expectedID = expected.id?.toString();
+                    if (current.counter !== expected.counter || currentID !== expectedID) {
+                        throw Object.assign(new Error("Database log head changed during write"), { code: 'HEAD_CONFLICT' });
+                    }
+                },
+            } : undefined);
         } catch (err: any) {
             txn.discard();
+            if (err?.code === 'HEAD_CONFLICT') throw err;
             throw new Error(`Error when setting heads: ${err.message}`);
         }
     }

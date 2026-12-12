@@ -56,10 +56,10 @@ export class Dispatcher {
             this.lock.unlock();
         }
 
-        // Safe to fire off reducers now that event is persisted
-       this.reducers.map(async (reducer) => {
-			await reducer.reduce(events);
-		});
+        // Wait for application so commit callers can immediately query the new state.
+        for (const reducer of this.reducers) {
+            await reducer.reduce(events);
+        }
     }
 
     // Query searches the internal event store and returns a query result.

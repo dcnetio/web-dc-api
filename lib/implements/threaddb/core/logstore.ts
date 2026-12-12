@@ -70,8 +70,8 @@ export interface AddrBook {
 export interface HeadBook {  
   addHead(threadId: ThreadID, peerId: PeerId, head: Head): Promise<void>;  
   addHeads(threadId: ThreadID, peerId: PeerId, heads: Head[]): Promise<void>;  
-  setHead(threadId: ThreadID, peerId: PeerId, head: Head): Promise<void>;  
-  setHeads(threadId: ThreadID, peerId: PeerId, heads: Head[]): Promise<void>;  
+  setHead(threadId: ThreadID, peerId: PeerId, head: Head, expected?: Head): Promise<void>;
+  setHeads(threadId: ThreadID, peerId: PeerId, heads: Head[], expected?: Head): Promise<void>;
   heads(threadId: ThreadID, peerId: PeerId): Promise<Head[]>;  
   clearHeads(threadId: ThreadID, peerId: PeerId): Promise<void>;  
   headsEdge(threadId: ThreadID): Promise<bigint>;  
