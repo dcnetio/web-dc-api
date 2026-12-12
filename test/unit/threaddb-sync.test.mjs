@@ -65,7 +65,7 @@ function methods(fileFor, className, names, dependencies = {}) {
   return vm.runInNewContext(`${compiled}; Subject`, {
     Key, dagCBOR, decode: dagCBOR.decode, encode: dagCBOR.encode,
     dagCBOR__namespace: dagCBOR, threadsId: { ThreadID: { fromString: id } },
-    TextEncoder, TextDecoder, Uint8Array, Error, Promise, setTimeout, clearTimeout,
+    AbortController, TextEncoder, TextDecoder, Uint8Array, Error, Promise, setTimeout, clearTimeout,
     console: quietConsole, CoreActionType: { Create: 0, Save: 1, Delete: 2 },
     newRecord: toThreadRecord,
     ...cborBindings,
@@ -223,15 +223,20 @@ for (const [variant, fileFor] of variants) {
       GetRecordsReply: { decode: data => { assert.equal(data, bytes); return { logs: [] }; } },
     } };
     let calls = 0;
+    const paused = new Error("getting local records: committed index scan paused; retry this page");
+    const failures = [];
+    const delays = [];
     class Transport {
       async unaryCall(method, payload) {
         assert.equal(method, '/net.pb.Service/GetRecords');
         assert.equal(payload, bytes);
         calls++;
+        if (failures.length) throw failures.shift();
         return bytes;
       }
     }
     const Client = methods(fileFor, 'DBGrpcClient', ['getRecordsFromPeer'], {
+      setTimeout(fn, delay) { delays.push(delay); fn(); },
       [variant === 'source' ? 'net_pb' : 'net$1']: proto,
       ...(variant === 'cjs' ? { grpcLibp2pClient: { Libp2pGrpcClient: Transport } } : { Libp2pGrpcClient: Transport }),
     });
@@ -239,6 +244,16 @@ for (const [variant, fileFor] of variants) {
     client.client = {};
     assert.deepEqual(Object.keys(await client.getRecordsFromPeer({}, {})), []);
     assert.equal(calls, 1);
+    failures.push(paused, paused);
+    await client.getRecordsFromPeer({}, {});
+    assert.equal(calls, 4);
+    assert.deepEqual(delays, [50, 100]);
+    failures.push(new Error("record offset is outside the committed log history"));
+    await assert.rejects(client.getRecordsFromPeer({}, {}), /outside/);
+    assert.equal(calls, 5);
+    failures.push(paused, paused, paused, paused);
+    await assert.rejects(client.getRecordsFromPeer({}, {}), /paused/);
+    assert.equal(calls, 9);
   });
 
   test(`${variant} head, sequence checkpoint and edge invalidation commit conditionally together`, async () => {
@@ -592,6 +607,202 @@ for (const [variant, fileFor] of variants) {
     assert.equal(loads, 2);
     assert.equal(manager.dbs.size, 2);
   });
+  test(`${variant} concurrent refresh shares a pull only for the same manager, thread and peer mode`, async () => {
+    const Module = methods(fileFor, 'DatabaseModule', ['refreshDBFromDC'], {
+      [variant === 'source' ? 'logger' : 'logger$9']: quietConsole,
+    });
+    const database = new Module();
+    database.assertInitialized = () => {};
+    database.initDBManager = async () => {};
+    const gate = deferred();
+    let pulls = 0;
+    const refreshDBFromDC = async () => { pulls++; return gate.promise; };
+    database.context = { dbManager: { refreshDBFromDC } };
+    const callers = Array.from({ length: 100 }, () => database.refreshDBFromDC('a'));
+    await tick();
+    assert.equal(pulls, 1);
+    callers.push(database.refreshDBFromDC('b'), database.refreshDBFromDC('a', false));
+    await tick();
+    assert.equal(pulls, 3);
+    database.context.dbManager = { refreshDBFromDC };
+    callers.push(database.refreshDBFromDC('a'));
+    await tick();
+    assert.equal(pulls, 4);
+    const failure = new Error('offline');
+    gate.resolve(failure);
+    assert.ok((await Promise.all(callers)).every(err => err === failure));
+    assert.equal(database.activeRefreshes.size, 0);
+    await database.refreshDBFromDC('a');
+    assert.equal(pulls, 5);
+  });
+
+  test(`${variant} matching schemas avoid writes but missing indexes and changed schemas are repaired`, async () => {
+    const DB = methods(fileFor, 'DB', ['upgradeCollections']);
+    const db = new DB();
+    const schema = { type: 'object' };
+    const indexes = new Map([['_id', { unique: true }], ['_mod', { unique: false }]]);
+    db.collections = new Map([['apps', { schema, indexes }]]);
+    const writes = [];
+    db.newCollection = async (config, force) => { assert.equal(force, true); writes.push(config.name); };
+    const config = { name: 'apps', schema: { ...schema } };
+    await db.upgradeCollections([config]);
+    assert.deepEqual(writes, []);
+    await db.upgradeCollections([{ ...config, schema: { ...schema, title: 'changed' } }]);
+    await db.upgradeCollections([{ ...config, indexes: [{ path: 'title', unique: false }] }]);
+    indexes.delete('_mod');
+    await db.upgradeCollections([config, { ...config, name: 'missing' }]);
+    assert.deepEqual(writes, ['apps', 'apps', 'apps', 'missing']);
+  });
+
+  test(`${variant} missing local blocks never turn an existing database into a verified empty start`, async () => {
+    const Network = methods(fileFor, 'Network', ['threadOffsets'], {
+      getHeadUndef: async () => ({ counter: 0 }),
+    });
+    const net = new Network();
+    const log = { id: id('log'), head: { id: id('unavailable'), counter: 50000 } };
+    net.logstore = { getThread: async () => ({ logs: [log] }) };
+    net.uniquePeers = async () => [];
+    net.isKnown = async () => false;
+    const status = { empty: false };
+    const [offsets] = await net.threadOffsets(id('thread'), status);
+    assert.equal(offsets.log.counter, 0);
+    assert.equal(status.empty, false);
+    log.head = { counter: 0 };
+    await net.threadOffsets(id('thread'), status);
+    assert.equal(status.empty, true);
+  });
+
+  test(`${variant} normal pulls never replay legacy history, even after a manual repair times out`, async () => {
+    let timeout, signal, reads = 0, locked = false;
+    const Network = methods(fileFor, 'Network', ['pullThreadDeal', 'repairHistory',
+      'pendingHistoryRepair', 'repairThreadRecords'], {
+      netPullingLimit: 500, IOS_RECORD_PULL_LIMIT: 100,
+      setTimeout(fn, delay) { assert.equal(delay, 15000); timeout = fn; },
+    });
+    const net = new Network();
+    net.historyRepairs = new Map();
+    net.recentFullRecordPulls = new Map();
+    const tid = id('thread'), gate = deferred(), connector = {};
+    net.getConnector = () => [connector, true];
+    net.getRecordSyncMutex = () => ({
+      async acquire() { assert.equal(locked, false); locked = true; },
+      release() { locked = false; },
+    });
+    net.threadOffsets = async () => [{}, [id('peer')]];
+    net.getPeers = async () => [];
+    net.logstore = { metadata: {
+      getBool: async (_, key) => key === 'record-chain-order-repair-v2', getString: async () => null,
+    } };
+    net.getRecords = async () => ({});
+    net.syncThreadHeadsFromPeer = async () => {};
+    net.getRecord = async (_, cid, abort) => {
+      assert.equal(locked, false);
+      reads++;
+      signal = abort;
+      return gate.promise;
+    };
+    await net.pullThreadDeal(tid);
+    await tick();
+    assert.equal(net.pendingHistoryRepair('thread'), undefined);
+    assert.equal(reads, 0);
+    net.logstore.getThread = async () => ({ logs: [{ id: id('log'), head: { id: id('known'), counter: 1000000 } }] });
+    const task = net.repairHistory(tid);
+    assert.equal(net.repairHistory(tid), task);
+    await tick();
+    await net.pullThreadDeal(tid);
+    assert.equal(net.pendingHistoryRepair('thread'), task);
+    assert.equal(reads, 1);
+    timeout();
+    await assert.rejects(task, /timed out/);
+    await net.pullThreadDeal(tid);
+    await tick();
+    assert.equal(reads, 1);
+    assert.equal(signal.aborted, true);
+    assert.equal(net.pendingHistoryRepair('thread'), undefined);
+  });
+
+  test(`${variant} history resumes at the first uncommitted CID and stops on session close`, async () => {
+    const Network = methods(fileFor, 'Network', ['repairThreadRecords'], {
+      CID: { parse: id }, CID$1: { parse: id },
+    });
+    const net = new Network();
+    let cursor, complete = false, fail = true, writes = 0;
+    const reads = [];
+    const connector = {
+      getNetRecordCreateTime: async () => 1n,
+      handleNetRecords: async () => { writes++; },
+    };
+    net.getConnector = () => [connector, true];
+    net.logstore = { metadata: {
+      getBool: async () => complete, putBool: async () => { complete = true; },
+      getString: async () => cursor, putString: async (_, key, next) => { cursor = next; },
+    } };
+    net.logstore.getThread = async () => ({ logs: [{ id: id('log'), head: { id: id('33') } }] });
+    const restore = () => net.repairThreadRecords(id('thread'));
+    net.getRecord = async (_, cid) => {
+      const n = Number(cid.toString());
+      reads.push(n);
+      if (n === 1 && fail) connector.closed = true;
+      return { cid: () => cid, prevID: () => n === 1 ? undefined : id(String(n - 1)) };
+    };
+    await assert.rejects(restore(), /connection changed/);
+    assert.equal(cursor, '1');
+    assert.equal(complete, false);
+    assert.equal(writes, 1);
+    connector.closed = fail = false;
+    await restore();
+    assert.equal(complete, true);
+    assert.equal(writes, 2);
+    assert.deepEqual(reads.slice(31), [2, 1, 1]);
+  });
+
+  test(`${variant} history repair decodes once per record with bounded reads and ordered pages`, async () => {
+    const Network = methods(fileFor, 'Network', ['repairThreadRecords']);
+    const net = new Network();
+    let reads = 0, active = 0, peak = 0, done = false;
+    const count = 1000;
+    const decode = async (_store, record) => ({
+      async getBody() {
+        reads++;
+        peak = Math.max(peak, ++active);
+        await tick();
+        active--;
+        return { data: () => record.n, rawData: () => record.n };
+      },
+    });
+    const DB = methods(fileFor, 'DB', ['getNetRecordCreateTime', 'handleNetRecords'], {
+      threadEvent: { EventFromRecord: decode }, EventFromRecord: decode,
+    });
+    const db = new DB();
+    const key = { read() {} };
+    db.connector = { net: { bstore: {} } };
+    db.eventcodec = { eventsFromBytes: async timestamp => [{ timestamp }] };
+    let dispatches = 0;
+    db.dispatch = async events => {
+      assert.ok(events.length <= 32);
+      assert.ok(events.every((event, i) => event.timestamp === count - dispatches * 32 - events.length + i + 1));
+      dispatches++;
+    };
+    const connector = {
+      getNetRecordCreateTime: record => db.getNetRecordCreateTime(record, key),
+      handleNetRecords: records => db.handleNetRecords(records, key),
+    };
+    net.getConnector = () => [connector, true];
+    net.logstore = {
+      getThread: async () => ({ logs: [{ id: id('log'), head: { id: id(String(count)) } }] }),
+      metadata: { getString: async () => null, putString: async () => {}, getBool: async () => done, putBool: async () => { done = true; } },
+    };
+    net.getRecord = async (_, cid) => {
+      const n = Number(cid.toString());
+      return { n, cid: () => cid, prevID: () => n === 1 ? undefined : id(String(n - 1)) };
+    };
+    await net.repairThreadRecords(id('a'));
+    await net.repairThreadRecords(id('a'));
+    assert.equal(reads, count);
+    assert.equal(peak, 4);
+    assert.equal(dispatches, Math.ceil(count / 32));
+  });
+
   test(`${variant} public refresh preserves returned and thrown synchronization errors`, async () => {
     const DatabaseModule = methods(fileFor, 'DatabaseModule', ['refreshDBFromDC'], {
       [variant === 'source' ? 'logger' : 'logger$9']: quietConsole,
@@ -798,6 +1009,8 @@ for (const [variant, fileFor] of variants) {
     net.logstore = {
       async getThread() { return { logs: [{ id: id('log'), head: { id: id('new'), counter: 12 } }] }; },
       metadata: {
+        async getString(_tid, key) { return metadata.get(key); },
+        async putString(_tid, key, value) { metadata.set(key, value); },
         async getBool(_tid, key) { return metadata.get(key); },
         async putBool(_tid, key, value) { metadata.set(key, value); },
       },
@@ -963,6 +1176,37 @@ for (const [variant, fileFor] of variants) {
     const suffix = await net.readRemoteBranch(id('thread'), log, source, [log], new Set(['b']));
     assert.deepEqual(Array.from(suffix, entry => entry.value().cid().toString()), ['c']);
     assert.equal(pages, 1, 'later sync stops at the previously applied branch head');
+    pages = 0;
+    net.buildGetRecordsRequest = async (_, offsets, limit) => {
+      assert.equal(offsets.log.counter, 9);
+      assert.equal(offsets.log.id.toString(), "b");
+      assert.equal(limit, 1);
+      return { req: {}, serviceKey: {} };
+    };
+    await net.readRemoteBranch(id('thread'), log, source, [log], new Set(['b']), 9, id('b'));
+    assert.equal(pages, 1);
+  });
+
+  test(`${variant} reverse paging attaches only the correct CID and survives a divergent parent`, async () => {
+    const Network = methods(fileFor, 'Network', ['readRemoteBranch'], { IOS_RECORD_PULL_LIMIT: 2 });
+    const net = new Network();
+    const calls = [];
+    net.buildGetRecordsRequest = async (_, offsets, limit) => {
+      const { counter, id } = offsets.log;
+      calls.push([counter, id?.toString(), limit]);
+      return { req: { counter, id, limit }, serviceKey: {} };
+    };
+    const peer = { async getRecordsFromPeer({ counter, id: parent, limit }) {
+      if (parent) throw new Error('record offset is outside the committed log history');
+      return { log: { records: Array.from({ length: limit }, (_, i) => {
+        const n = counter + i + 1;
+        return { cid: () => id(String(n)), prevID: () => n > 1 ? id(String(n-1)) : undefined };
+      }) } };
+    } };
+    const log = { id: id('log'), head: { id: id('5'), counter: 5 } };
+    const records = await net.readRemoteBranch(id('thread'), log, peer, [log], new Set(['other']), 2, id('other'));
+    assert.deepEqual(calls, [[3, undefined, 2], [2, 'other', 1], [2, undefined, 1], [0, undefined, 2]]);
+    assert.deepEqual(Array.from(records, r => String(r.value().cid())), ['1','2','3','4','5']);
   });
 
   test(`${variant} multi-peer synchronization waits for every selected peer and reports unavailable peers`, async () => {
@@ -974,7 +1218,6 @@ for (const [variant, fileFor] of variants) {
     const peers = [id('first'), id('second')];
     const secondPeer = deferred();
     net.getRecordSyncMutex = mutex;
-    net.repairThreadRecords = async () => {};
     net.syncThreadHeadsFromPeer = async () => {};
     net.logstore = { metadata: { async getBool(_tid, key) { return key === 'record-chain-order-repair-v2'; } } };
     net.threadOffsets = async () => [{}, [...peers]];
@@ -1020,7 +1263,6 @@ for (const [variant, fileFor] of variants) {
       let stalled = false;
       const peer = id('peer');
       net.getRecordSyncMutex = mutex;
-      net.repairThreadRecords = async () => {};
       net.syncThreadHeadsFromPeer = async () => {};
       net.logstore = { metadata: { async getBool(_tid, key) { return key === 'record-chain-order-repair-v2'; } } };
       net.threadOffsets = async () => [{ log: { id: id('record-' + counter), counter } }, [peer]];
@@ -1085,3 +1327,59 @@ for (const [variant, fileFor] of variants) {
   });
 }
 
+
+
+test('verified snapshot requires matching heads, complete stream and no local conflicts', async () => {
+  const { sha256 } = await import('@noble/hashes/sha2.js');
+  const { bytesToHex } = await import('@noble/hashes/utils.js');
+  const fileFor = variants[0][1];
+  const Manager = methods(fileFor, 'DBManager', ['importDBStateFromReader'], {
+    snapshotHash: sha256, bytesToHex, multibaseDecode: json,
+  });
+  const manager = new Manager();
+  const Adapter = methods(fileFor, 'IDBDatastoreAdapter', ['newTransactionExtended']);
+  const { adapter, data } = memoryStore(Adapter);
+  manager.dbs = new Map([['thread', { datastore: adapter, defaultIndexFunc: () => async () => {} }]]);
+  const rows = ['/db/collection/apps/1|doc', '/db/event-revisions/apps/2|123'];
+  const digest = 'v1:' + bytesToHex(sha256(new TextEncoder().encode(['head', ...rows, ''].join('\n'))));
+  const restore = (header, lines) => manager.importDBStateFromReader(id('thread'),
+    { readLine: async () => lines.shift() ?? null }, undefined, header, digest);
+  await assert.rejects(restore('head', []), /digest mismatch/);
+  await assert.rejects(restore('other', [...rows]), /digest mismatch/);
+  data.clear();
+  assert.equal(await restore('head', [...rows]), true);
+  assert.ok(data.has('/db/event-revisions/apps/2'));
+  assert.equal(await restore('head', [...rows]), false);
+});
+
+test('snapshot export includes revisions and excludes indexes, then imports without replay', async () => {
+  const { sha256 } = await import('@noble/hashes/sha2.js');
+  const { bytesToHex } = await import('@noble/hashes/utils.js');
+  const { default: multibase } = await import('multibase');
+  const fileFor = variants[0][1];
+  const Manager = methods(fileFor, 'DBManager', ['exportDBToFile', 'importDBStateFromReader'], {
+    snapshotHash: sha256, bytesToHex, multibase, multibaseDecode: multibase.decode, textFormatLog: () => 'log',
+  });
+  const manager = new Manager();
+  const rows = new Map([['/db/collection/apps/live', json({ name: 'live' })],
+    ['/db/event-revisions/apps/live', json(20)], ['/db/event-revisions/apps/deleted', json(21)],
+    ['/_index/apps', json('private')]]);
+  manager.network = { getPbLogs: async () => [[{}], {}] };
+  manager.dbs = new Map([['thread', { datastore: { newTransactionExtended: async () => ({
+    async *queryExtended({ prefix }) {
+      for (const [key, value] of rows) if (key.startsWith(prefix)) yield { key, value };
+    },
+    async discard() {},
+  }) } }]]);
+  const [, file] = await manager.exportDBToFile({}, id('thread'), '', undefined, false);
+  const lines = new TextDecoder().decode(file).trimEnd().split('\n');
+  const header = lines.shift();
+  const Adapter = methods(fileFor, 'IDBDatastoreAdapter', ['newTransactionExtended']);
+  const { adapter, data } = memoryStore(Adapter);
+  manager.dbs.set('thread', { datastore: adapter, defaultIndexFunc: () => async () => {} });
+  const reader = { readLine: async () => lines.shift() ?? null };
+  assert.equal(await manager.importDBStateFromReader(id('thread'), reader, undefined, header,
+    'v1:' + bytesToHex(sha256(file))), true);
+  rows.delete('/_index/apps');
+  assert.deepEqual(data, rows);
+});

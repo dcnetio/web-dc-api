@@ -30,6 +30,7 @@ export class DatabaseModule implements DCModule, IDatabaseOperations {
   private context!: DCContext;
   private initialized: boolean = false;
   private dbLocation?: string;
+  private activeRefreshes?: Map<string, { manager: DBManager; promise: Promise<Error | null> }>;
   private initQueue: Promise<Error | null> = Promise.resolve(null);
 
   private validateThreadId(threadId: string): Error | null {
@@ -252,6 +253,7 @@ export class DatabaseModule implements DCModule, IDatabaseOperations {
     collectionInfos: ICollectionConfig[],
     fid?: string,
     multiPeersFlag: boolean = true,
+    snapshotDigest?: string,
   ): Promise<Error|null> {
    
     try {
@@ -274,6 +276,7 @@ export class DatabaseModule implements DCModule, IDatabaseOperations {
         collectionInfos,
         fid,
         multiPeersFlag,
+        snapshotDigest,
       );
       
       if (syncErr) {
@@ -340,6 +343,22 @@ export class DatabaseModule implements DCModule, IDatabaseOperations {
     }
   }
 
+  /** Manually replay unverified legacy history. Resolves false if no replay was needed. */
+  async repairHistory(thread: string): Promise<boolean> {
+    this.assertInitialized();
+    const manager = this.context.dbManager;
+    if (!manager) throw new Error("数据库管理器未初始化");
+    return manager.repairHistory(thread);
+  }
+
+  pendingHistoryRepair(thread: string): Promise<boolean> | undefined {
+    return this.context.dbManager?.pendingHistoryRepair(thread);
+  }
+
+  async historyComplete(thread: string): Promise<boolean> {
+    return !!await this.context.dbManager?.historyComplete(thread);
+  }
+
   /**
    * 刷新数据库
    * @param threadid 数据库ID
@@ -349,21 +368,32 @@ export class DatabaseModule implements DCModule, IDatabaseOperations {
     threadid: string,
     multiPeersFlag: boolean = true,
   ): Promise<Error | null> {
-
     try {
       this.assertInitialized();
-    await this.initDBManager();
-    
-    if (!this.context.dbManager) {
-      throw new Error("数据库管理器未初始化");
-    }
-        return await this.context.dbManager.refreshDBFromDC(threadid, multiPeersFlag);
-      } catch (error) {  
-        logger.error(`刷新数据库 ${threadid} 失败:`, error);  
-        return error as Error;  
+      await this.initDBManager();
+      const manager = this.context.dbManager;
+      if (!manager) throw new Error("数据库管理器未初始化");
+
+      // Share only in-flight pulls. A reset, different peer policy or retry gets its own pull.
+      const pulls = this.activeRefreshes ??= new Map();
+      const key = JSON.stringify([threadid, multiPeersFlag]);
+      const existing = pulls.get(key);
+      if (existing?.manager === manager) return await existing.promise;
+      const pending = {
+        manager,
+        promise: Promise.resolve().then(() => manager.refreshDBFromDC(threadid, multiPeersFlag)),
+      };
+      pulls.set(key, pending);
+      try {
+        return await pending.promise;
+      } finally {
+        if (pulls.get(key) === pending) pulls.delete(key);
       }
-  }  
-  
+    } catch (error) {
+      logger.error(`刷新数据库 ${threadid} 失败:`, error);
+      return error instanceof Error ? error : new Error(String(error));
+    }
+  }
 
   /**
    * 同步数据库到DC

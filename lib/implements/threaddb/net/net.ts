@@ -41,7 +41,6 @@ import { Node } from "../cbor/node";
 import { IPLDNode } from "../core/core";
 import {
   ThreadRecord,
-  TimestampedRecord,
   PeerRecords,
   netPullingLimit,
 } from "./define";
@@ -687,44 +686,102 @@ export class Network implements Net {
       await this.bstore.put(node.cid(), node.data());
     }
   }
-  /** Replay records acknowledged by SDK versions that ignored application errors. */
-  private async repairThreadRecords(tid: ThreadID): Promise<void> {
-    const [connector, appConnected] = this.getConnector(tid);
-    if (!appConnected) return;
-    const repairKey = "record-application-repair-v1";
-    if (await this.logstore.metadata.getBool(tid, repairKey)) return;
+  private readonly historyRepairs = new Map<string, Promise<boolean>>();
 
-    const info = await this.logstore.getThread(tid);
-    const records: TimestampedRecord[] = [];
-    for (const log of info.logs) {
+  pendingHistoryRepair(thread: string): Promise<boolean> | undefined {
+    return this.historyRepairs.get(thread);
+  }
+
+  async historyComplete(id: ThreadID): Promise<boolean> {
+    return !!await this.logstore.metadata.getBool(id, "record-application-repair-v1");
+  }
+
+  async markSnapshotComplete(id: ThreadID): Promise<void> {
+    await this.logstore.metadata.putBool(id, "record-application-repair-v1", true);
+  }
+
+  /** Explicit maintenance only. Never run from login, refresh or peer notifications. */
+  repairHistory(tid: ThreadID): Promise<boolean> {
+    const key = tid.toString();
+    const pending = this.historyRepairs.get(key);
+    if (pending) return pending;
+    const task = this.repairThreadRecords(tid)
+      .finally(() => this.historyRepairs.delete(key));
+    this.historyRepairs.set(key, task);
+    return task;
+  }
+
+  private async repairThreadRecords(tid: ThreadID): Promise<boolean> {
+    const [connector, connected] = this.getConnector(tid);
+    if (!connected || !connector || connector.closed) throw new Error("Database is not open");
+    const checkSession = () => {
+      if (connector.closed || this.getConnector(tid)[0] !== connector) {
+        throw new Error("Database connection changed during history repair");
+      }
+    };
+    const metadata = this.logstore.metadata;
+    const repairKey = "record-application-repair-v1";
+    if (await metadata.getBool(tid, repairKey)) return false;
+
+    // Only race reads. An abandoned read can never dispatch events or advance a cursor.
+    const controller = new AbortController();
+    const read = async <T>(operation: Promise<T>): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([operation, new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("History read timed out")), 15000);
+        })]);
+      } catch (error) {
+        controller.abort();
+        throw error;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    const { logs } = await this.logstore.getThread(tid);
+    let changed = false;
+    for (const log of logs) {
       let cid = log.head?.id;
-      let counter = log.head?.counter || 0;
+      if (!cid) continue;
+      const key = "record-repair-next-v1/" + log.id.toString();
+      const saved = await metadata.getString(tid, key);
+      if (saved === "done") continue;
+      if (saved) cid = CID.parse(saved);
       const visited = new Set<string>();
-      while (cid && cid.toString() !== "") {
-        const recordId = cid.toString();
-        if (visited.has(recordId)) throw new Error("Cycle in database record history");
-        visited.add(recordId);
-        // Snapshots may contain the same missing-document bug. Replay their history too.
-        const record = await this.getRecord(tid, cid);
-        const threadRecord = newRecord(record, tid, log.id);
-        records.push({
-          record,
-          counter,
-          logid: log.id,
-          createtime: await connector!.getNetRecordCreateTime(threadRecord),
-        });
-        cid = record.prevID();
-        counter--;
+      while (cid) {
+        // Full-document events and persisted per-document revisions (including deletes)
+        // allow newest-first pages. Never split the events inside a record.
+        const page: { record: IThreadRecord; createtime: BigInt }[] = [];
+        while (cid && page.length < 32) {
+          const batch: IThreadRecord[] = [];
+          while (cid && batch.length < 4) {
+            checkSession();
+            const recordId = cid.toString();
+            if (visited.has(recordId)) throw new Error("Cycle in database record history");
+            visited.add(recordId);
+            const record: IRecord = await read(this.getRecord(tid, cid, controller.signal));
+            if (record.cid().toString() !== recordId) throw new Error("History CID mismatch");
+            batch.push(newRecord(record, tid, log.id));
+            cid = record.prevID();
+          }
+          checkSession();
+          page.push(...await read(Promise.all(batch.map(async record => ({
+            record, createtime: await connector.getNetRecordCreateTime(record, controller.signal),
+          })))));
+        }
+        checkSession();
+        page.sort((a, b) => a.createtime < b.createtime ? -1 : a.createtime > b.createtime ? 1 : 0);
+        const error = await connector.handleNetRecords(page.map(entry => entry.record));
+        if (error) throw error;
+        changed = true;
+        checkSession();
+        await metadata.putString(tid, key, cid?.toString() || "done");
+        if (cid) await new Promise(resolve => setTimeout(resolve, 0));
       }
     }
-    records.sort((a, b) => a.createtime < b.createtime ? -1 : a.createtime > b.createtime ? 1 : 0);
-    if (records.length > 0) {
-      const error = await connector!.handleNetRecords(
-        records.map(entry => newRecord(entry.record, tid, entry.logid)),
-      );
-      if (error) throw error;
-    }
-    await this.logstore.metadata.putBool(tid, repairKey, true);
+    checkSession();
+    await metadata.putBool(tid, repairKey, true);
+    return changed;
   }
 
   async pullThreadDeal(
@@ -733,9 +790,9 @@ export class Network implements Net {
   ): Promise<Record<string, PeerRecords>> {
     const mutex = this.getRecordSyncMutex(tid.toString());
     await mutex.acquire();
+    const initial = { empty: false };
     try {
-      await this.repairThreadRecords(tid);
-      let [offsets, peers] = await this.threadOffsets(tid);
+      let [offsets, peers] = await this.threadOffsets(tid, initial);
       try {
         const extPeers = await this.getPeers(tid);
         if (extPeers && extPeers.length > 0) {
@@ -853,6 +910,14 @@ export class Network implements Net {
         }
       }
 
+      // Only a pull starting without any acknowledged history can establish
+      // completeness on its own. Unknown local blocks still have real heads.
+      if (initial.empty) {
+        const [connector] = this.getConnector(tid);
+        if (connector && !connector.closed && !await this.historyComplete(tid)) {
+          await this.markSnapshotComplete(tid);
+        }
+      }
       this.recentFullRecordPulls.set(tid.toString(), Date.now());
       return {};
     } catch (err) {
@@ -946,12 +1011,14 @@ export class Network implements Net {
    */
   async threadOffsets(
     tid: ThreadID,
+    initial?: { empty: boolean },
   ): Promise<[Record<string, Head>, PeerId[]]> {
     const info = await this.logstore.getThread(tid);
 
     const offsets: Record<string, Head> = {};
     const addrs: TMultiaddr[] = [];
 
+    if (initial) initial.empty = info.logs.every(log => !log.head?.id && !log.head?.counter);
     // Process all logs in thread
     for (const lg of info.logs) {
       // Check if head is known
@@ -1008,23 +1075,46 @@ export class Network implements Net {
     source: DBClient,
     logs: IThreadLogInfo[],
     knownHeads: Set<string> = new Set(),
+    localCounter = 0,
+    localHead?: CID,
   ): Promise<IThreadRecord[]> {
     const offsets: Record<string, Head> = {};
     for (const item of logs) offsets[item.id.toString()] = item.head ?? { counter: 0 };
     const lid = log.id.toString();
     let cursor = log.head?.id;
     let remaining = Number(log.head?.counter || 0);
-    let usePages = remaining > 0;
+    let usePages = Number.isSafeInteger(remaining) && remaining > 0;
     const records: IThreadRecord[] = [];
     const visited = new Set<string>();
     while (cursor && !knownHeads.has(cursor.toString())) {
-      const pageSize = Math.min(remaining, IOS_RECORD_PULL_LIMIT);
+      // Limit the first request to the expected delta. A stale counter never
+      // ends the walk: only a matching CID or the end of the chain does.
+      const delta = Number.isSafeInteger(localCounter) && localCounter > 0 && remaining > localCounter
+        ? remaining - localCounter : remaining;
+      const pageSize = Math.min(delta, IOS_RECORD_PULL_LIMIT);
       let page: IRecord[] = [];
       if (usePages && pageSize > 0) {
-        offsets[lid] = { counter: remaining - pageSize };
-        const { req, serviceKey } = await this.buildGetRecordsRequest(tid, offsets, pageSize);
-        const response = await source.getRecordsFromPeer(req, serviceKey);
-        const candidates = response[lid]?.records || [];
+        const start = remaining - pageSize;
+        // Only the page adjacent to our head has a known offset CID. Earlier
+        // reverse pages are anchored by the expected last CID checked below.
+        const parent = start > 0 && start === localCounter ? localHead : undefined;
+        const fetchPage = async (id?: CID) => {
+          offsets[lid] = { counter: start, id };
+          const { req, serviceKey } = await this.buildGetRecordsRequest(tid, offsets, pageSize);
+          const response = await source.getRecordsFromPeer(req, serviceKey);
+          return response[lid]?.records || [];
+        };
+        let candidates: IRecord[];
+        try {
+          candidates = await fetchPage(parent);
+        } catch (error) {
+          // A genuine fork has no shared offset at this counter. Ask for
+          // the peer's page, then verify it against the advertised chain.
+          if (!parent || !/record offset is outside the committed log history|committed index scan paused/.test(String(error))) {
+            throw error;
+          }
+          candidates = await fetchPage();
+        }
         // A sequence lookup is only a hint. Accept a page whose newest CID
         // matches the predecessor independently obtained from the next page.
         if (candidates.length && candidates[candidates.length - 1]!.cid().toString() === cursor.toString()) {
@@ -1075,7 +1165,7 @@ export class Network implements Net {
         const knownHeads = new Set<string>();
         if (localCid) knownHeads.add(localCid);
         if (previousBranch) knownHeads.add(previousBranch);
-        const chain = await this.readRemoteBranch(tid, log, source, logs, knownHeads);
+        const chain = await this.readRemoteBranch(tid, log, source, logs, knownHeads, local.counter, local.id);
         const parent = chain[0]?.value().prevID()?.toString();
         if (parent === localCid && chain.length > 0) {
           for (let i = 0; i < chain.length; i += IOS_RECORD_PULL_LIMIT) {
@@ -1503,7 +1593,7 @@ export class Network implements Net {
    * @returns 检索到的记录
    * @throws 如果无法获取服务密钥或记录
    */
-  async getRecord(id: ThreadID, rid: CID): Promise<IRecord> {
+  async getRecord(id: ThreadID, rid: CID, signal?: AbortSignal): Promise<IRecord> {
     // 从存储中获取服务密钥
     const serviceKey = await this.logstore.keyBook.serviceKey(id);
 
@@ -1514,7 +1604,7 @@ export class Network implements Net {
 
     const sk = SymmetricKey.fromSymKey(serviceKey);
     // 使用CBOR获取记录
-    return await GetRecord(this.dagService, rid, sk);
+    return await GetRecord(this.dagService, rid, sk, false, signal);
   }
   /**
    * Set a thread log checkpoint

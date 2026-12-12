@@ -84,6 +84,7 @@ export class NewOptions {
   block?: boolean | undefined;
   token?: ThreadToken | undefined; 
   fid?: string | undefined;
+  snapshotDigest?: string;
 
   constructor(init?: Partial<NewOptions>) {  
       Object.assign(this, init);  

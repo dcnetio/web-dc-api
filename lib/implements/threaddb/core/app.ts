@@ -32,7 +32,7 @@ export interface App {
   validateNetRecordBody( body: IPLDNode, identity: PubKey): Promise<Error | undefined>  
   handleNetRecord( rec: IThreadRecord, key?: ThreadKey): Promise<Error | undefined>  
   handleNetRecords?(records: IThreadRecord[], key?: ThreadKey): Promise<Error | undefined>
-  getNetRecordCreateTime(rec: IThreadRecord, key?: ThreadKey): Promise<BigInt>  
+  getNetRecordCreateTime(rec: IThreadRecord, key?: ThreadKey, signal?: AbortSignal): Promise<BigInt>
 }  
 
 // 本地事件总线实现  
@@ -86,6 +86,10 @@ export interface LocalEvent {
 
 // 网络接口  
 export interface Net extends net_Net {  
+  repairHistory(id: ThreadID): Promise<boolean>
+  pendingHistoryRepair(thread: string): Promise<boolean> | undefined
+  historyComplete(id: ThreadID): Promise<boolean>
+  markSnapshotComplete(id: ThreadID): Promise<void>
   bstore: Blocks;
   connectApp(app: App, threadId: ThreadID): Promise<Connector>
 
@@ -116,7 +120,8 @@ export interface Net extends net_Net {
 }  
 
 // 连接器实现  
-export class Connector {  
+export class Connector {
+  closed = false;
   public readonly token: Token
   
   constructor(  
@@ -194,9 +199,9 @@ export class Connector {
 
   // 调用连接应用的 GetNetRecordCreateTime 解析记录创建时间
   async getNetRecordCreateTime(
-    rec: IThreadRecord
+    rec: IThreadRecord, signal?: AbortSignal
   ): Promise<BigInt> {
-    return this.app.getNetRecordCreateTime(rec, this.threadKey);
+    return this.app.getNetRecordCreateTime(rec, this.threadKey, signal);
   }
 
   private generateRandomBytes(size: number): Uint8Array {  
