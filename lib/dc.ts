@@ -13,6 +13,7 @@ import { DcUtil } from "./common/dcutil";
 import { type Helia } from "helia";
 import { Libp2p } from "@libp2p/interface";
 import { dc_protocol, isIframeOpen } from "./common/define";
+import { isExpectedThreadDBAbsence } from "./implements/threaddb/db-absence";
 import { DCGrpcServer } from "./implements/threaddb/net/grpcserver";
 import { Ed25519PrivKey, Ed25519PubKey } from "./common/dc-key/ed25519";
 import { DCContext } from "../lib/interfaces/DCContext";
@@ -1052,6 +1053,7 @@ export class DC implements DCContext {
               return [null, new Error("数据库模块不存在")];
             }
             const [dbinfo, error] = await this.db.getDBInfo(threadid);
+            if (error && !isExpectedThreadDBAbsence(error)) return [null, error];
             if (dbinfo != null && !error) {
               //本地数据库存在,检查是否需要表结构升级
               if (verno) {
@@ -1147,7 +1149,7 @@ export class DC implements DCContext {
               return [dbinfo, null];
             } else if (threadid != "") {
               //本地数据库不存在,从DC同步
-              await this.db.syncDbFromDC(
+              const syncError = await this.db.syncDbFromDC(
                 threadid,
                 dbName,
                 "",
@@ -1158,6 +1160,7 @@ export class DC implements DCContext {
                 fid,
                 !this.isIOSBrowser(),
               );
+              if (syncError) return [null, syncError];
               const [dbinfo, error] = await this.db.getDBInfo(threadid);
               if (dbinfo != null && !error) {
                 this.dbThreadId = dbinfo.id;

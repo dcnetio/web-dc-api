@@ -173,8 +173,10 @@ class Logstore implements ILogstore {
         }
         await this.keyBook.addPubKey(id, lg.id, lg.pubKey);
         await this.addrBook.addAddrs(id, lg.id, lg.addrs, PermanentAddrTTL);
-        if (lg.head ) {
-            await this.headBook.setHead(id, lg.id, lg.head);
+        if (lg.head?.id) {
+            // Registration can only seed an empty log. A concurrent append
+            // takes precedence over the advertised preload snapshot.
+            await this.headBook.setHead(id, lg.id, lg.head, { counter: 0 });
         }
         if (lg.managed || lg.privKey) {
             await this.metadata.putBool(id, lg.id.toString() + managedSuffix, true);

@@ -31,6 +31,7 @@ export const ErrInvalidNetRecordBody = new Error('app denied net record body')
 export interface App {  
   validateNetRecordBody( body: IPLDNode, identity: PubKey): Promise<Error | undefined>  
   handleNetRecord( rec: IThreadRecord, key?: ThreadKey): Promise<Error | undefined>  
+  handleNetRecords?(records: IThreadRecord[], key?: ThreadKey): Promise<Error | undefined>
   getNetRecordCreateTime(rec: IThreadRecord, key?: ThreadKey): Promise<BigInt>  
 }  
 
@@ -178,6 +179,17 @@ export class Connector {
     rec: IThreadRecord
   ): Promise<Error | undefined> {
     return this.app.handleNetRecord( rec, this.threadKey);
+  }
+
+  async handleNetRecords(records: IThreadRecord[]): Promise<Error | undefined> {
+    if (this.app.handleNetRecords) {
+      return this.app.handleNetRecords(records, this.threadKey);
+    }
+    for (const record of records) {
+      const error = await this.handleNetRecord(record);
+      if (error) return error;
+    }
+    return;
   }
 
   // 调用连接应用的 GetNetRecordCreateTime 解析记录创建时间

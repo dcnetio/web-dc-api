@@ -5,7 +5,7 @@ import { ThreadID } from '@textile/threads-id';
 const AllowEmptyRestore = false  
 
 // 元数据键前缀  
-const tmetaBase = new Key('/thread/meta')  
+export const tmetaBase = new Key('/thread/meta')
 
 
 export function newThreadMetadata(ds: Datastore): DsThreadMetadata {

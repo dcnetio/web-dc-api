@@ -16,7 +16,7 @@ import { DB as ThreadDb } from '../implements/threaddb/db/db';
 import { Network } from "../implements/threaddb/net/net";
 import { createContext, DBManager } from "../implements/threaddb/dbmanager";
 import { ICollectionConfig, IDBInfo, ManagedOptions } from "../implements/threaddb/core/core";
-import ThreadID from "@textile/threads-id";
+import { ThreadID } from "@textile/threads-id";
 
 const logger = createLogger('DatabaseModule');
 const storagePrefix = "dc-";
@@ -357,8 +357,7 @@ export class DatabaseModule implements DCModule, IDatabaseOperations {
     if (!this.context.dbManager) {
       throw new Error("数据库管理器未初始化");
     }
-        await this.context.dbManager.refreshDBFromDC(threadid, multiPeersFlag);
-        return null;  
+        return await this.context.dbManager.refreshDBFromDC(threadid, multiPeersFlag);
       } catch (error) {  
         logger.error(`刷新数据库 ${threadid} 失败:`, error);  
         return error as Error;  

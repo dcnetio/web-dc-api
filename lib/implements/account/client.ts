@@ -170,8 +170,7 @@ export class AccountClient {
       "/dcnet.pb.Service/AddSubPubkey",
       messageBytes,
       30000,
-      signal,
-      { waitForTrailers: true },
+      signal
     );
     const decoded = dcnet.pb.AddSubPubkeyReply.decode(responseData);
     return true;
