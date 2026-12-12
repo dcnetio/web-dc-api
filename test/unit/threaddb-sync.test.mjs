@@ -43,6 +43,16 @@ function methods(fileFor, className, names, dependencies = {}) {
     parsed.set(file, ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true));
   }
   const ast = parsed.get(file);
+  const cborBindings = {};
+  for (const statement of ast.statements) {
+    if (!ts.isImportDeclaration(statement) || statement.moduleSpecifier.text !== '@ipld/dag-cbor') continue;
+    const bindings = statement.importClause?.namedBindings;
+    if (bindings && ts.isNamedImports(bindings)) {
+      for (const binding of bindings.elements) {
+        cborBindings[binding.name.text] = dagCBOR[binding.propertyName?.text ?? binding.name.text];
+      }
+    }
+  }
   const cls = ast.statements.find((node) => ts.isClassDeclaration(node) && node.name.text === className);
   const members = names.map((name) => {
     const member = cls.members.find((node) => node.name?.text === name);
@@ -54,11 +64,11 @@ function methods(fileFor, className, names, dependencies = {}) {
   }).outputText;
   return vm.runInNewContext(`${compiled}; Subject`, {
     Key, dagCBOR, decode: dagCBOR.decode, encode: dagCBOR.encode,
-    decode$k: dagCBOR.decode, decode$j: dagCBOR.decode, encode$e: dagCBOR.encode, encode$f: dagCBOR.encode,
     dagCBOR__namespace: dagCBOR, threadsId: { ThreadID: { fromString: id } },
     TextEncoder, TextDecoder, Uint8Array, Error, Promise, setTimeout, clearTimeout,
     console: quietConsole, CoreActionType: { Create: 0, Save: 1, Delete: 2 },
     newRecord: toThreadRecord,
+    ...cborBindings,
     ...dependencies,
   });
 }

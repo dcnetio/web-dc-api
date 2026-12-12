@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - "package.json"
+      - "package-lock.json"
 
 concurrency:
   group: publish-${{ github.ref }}
@@ -59,7 +60,9 @@ jobs:
         run: |
           npm ci
           npm test
-          npm run build --if-present
+          npm run build
+          DCAPI_TEST_BUILDS=1 node --test test/unit/threaddb-sync.test.mjs
+          bash scripts/check-browser-compat.sh
 
       # ---------------------------------------------------
       # 👇 关键修正：Token 必须加在这一步，否则还会报 404/权限错误
