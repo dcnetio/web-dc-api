@@ -170,6 +170,11 @@ export class DB implements App, IDB {
         }
       }
     }
+    // Only revisit interrupted local commits, after the collections are ready.
+    // Missing blocks must not prevent the user from opening the existing DB.
+    void n.restorePendingApplications(id, dbInstance.connector).catch(error => {
+      console.warn("Pending local application retained for retry", error);
+    });
     return dbInstance;
   }
 

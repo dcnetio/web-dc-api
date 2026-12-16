@@ -96,9 +96,10 @@ export interface Net extends net_Net {
   createRecord(  
     threadId: ThreadID,  
     body: IPLDNode,  
-    options?: { threadToken?: ThreadToken, apiToken?: Token }  
+    options?: { threadToken?: ThreadToken, apiToken?: Token, apply?: () => Promise<void> }
   ): Promise<IThreadRecord>  
   
+  restorePendingApplications(id: ThreadID, connector: Connector): Promise<void>;
   getDagService(): DAGCBOR ;
 
   validate(  
@@ -114,9 +115,9 @@ export interface Net extends net_Net {
   ): Promise<{ req: net_pb.pb.IGetRecordsRequest, serviceKey: SymKey }> 
   updateRecordsFromPeer(tid: ThreadID,peerId: PeerId|null,client?:DBClient): Promise<void>
   getMutexForThread(threadId: string): AsyncMutex 
-  preLoadLogs(tid: ThreadID, logs: net_pb.pb.Log[]): Promise<void> 
+  preLoadLogs(tid: ThreadID, logs: net_pb.pb.Log[]): Promise<boolean>
   createExternalLogsIfNotExist(tid: ThreadID, logs: IThreadLogInfo[]): Promise<void> 
-  createExternalLogsIfNotExistForPreload(tid: ThreadID, logs: IThreadLogInfo[]): Promise<void>
+  createExternalLogsIfNotExistForPreload(tid: ThreadID, logs: IThreadLogInfo[]): Promise<boolean>
 }  
 
 // 连接器实现  
@@ -146,15 +147,17 @@ export class Connector {
 
   // 调用 net.createRecord 并提供线程 ID 和 API 令牌
   async createNetRecord(
-    body: IPLDNode, 
-    token?: ThreadToken
+    body: IPLDNode,
+    token?: ThreadToken,
+    apply?: () => Promise<void>,
   ): Promise<IThreadRecord> {
     return this.net.createRecord(
       this.threadId, 
       body, 
       {
         ...(token !== undefined ? { threadToken: token } : {}),
-        apiToken: this.token
+        apiToken: this.token,
+        apply,
       }
     );
   }

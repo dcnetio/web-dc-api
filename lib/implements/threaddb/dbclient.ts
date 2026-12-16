@@ -79,28 +79,35 @@ export class DBClient {
     rec: IRecord,
     counter: number
   ): Promise<void> {
-    try {
-      if (this.client.p2pNode == null) {
-        throw new Error("p2pNode is null");
-      }
-      const grpcClient = new DBGrpcClient(this.client, this.net);
-      const releaseTransport = await this.dc.acquireBackgroundTransport();
+    const node = this.client.p2pNode;
+    if (node == null) throw new Error("p2pNode is null");
+    const grpcClient = new DBGrpcClient(this.client, this.net);
+    const send = async () => {
+      const release = await this.dc.acquireBackgroundTransport();
       try {
         await grpcClient.pushRecordToPeer(tid, lid, rec, counter, this.logstore);
       } finally {
-        releaseTransport();
+        release();
       }
-      //开启threaddb的block记录上报流
-      await this.dc.createTransferStream(
-        this.client.p2pNode,
-        this.client.blockstore,
-        this.client.peerAddr,
-        BrowserType.Record,
-        rec.cid().toString()
-      );
-    } catch (err: any) {
-      throw err;
+    };
+    const transfer = () => this.dc.createTransferStream(
+      node, this.client.blockstore, this.client.peerAddr,
+      BrowserType.Record, rec.cid().toString(),
+    );
+    try {
+      await send();
+    } catch (err) {
+      if (!(err instanceof Error) || err.message !== "record history transfer required") {
+        throw err;
+      }
+      // The transfer uses the same transport gate. Release the unary call
+      // first, then require an explicit commit acknowledgement on retry.
+      await transfer();
+      await send();
+      return;
     }
+    // Older nodes start background processing after the unary response.
+    await transfer();
   }
 
   async pushLogToPeer(
@@ -212,12 +219,12 @@ export class DBClient {
           if (!edge.threadID) continue;
           const tid = ThreadID.fromBytes(edge.threadID);
           // 获取本地可能已更新的边缘
-          let addrEdgeLocal = 0,
-            headsEdgeLocal = 0;
+          let addrEdgeLocal = 0n,
+            headsEdgeLocal = 0n;
           try {
             const localEdges = await this.localEdges(tid);
-            addrEdgeLocal = Number(localEdges.addrEdge) || 0;
-            headsEdgeLocal = Number(localEdges.headsEdge) || 0;
+            addrEdgeLocal = localEdges.addrEdge;
+            headsEdgeLocal = localEdges.headsEdge;
           } catch (err: any) {
             // 允许本地边缘为空
             if (
@@ -233,22 +240,22 @@ export class DBClient {
           }
           let needPush = false;
           // 检查地址边缘是否有更新
-          const responseAddrEdge = Number(edge.addressEdge) || 0;
-          if (responseAddrEdge !== 0 && responseAddrEdge !== addrEdgeLocal) {
+          const responseAddrEdge = BigInt(edge.addressEdge?.toString() ?? "0");
+          if (responseAddrEdge !== 0n && responseAddrEdge !== addrEdgeLocal) {
             // 调度日志更新
             await this.scheduleUpdateLogs(tid);
             needPush = true;
             console.debug(`Log information update for thread ${tid} scheduled`);
           }
           // 检查头部边缘是否有更新
-          const responseHeadEdge = Number(edge.headsEdge) || 0;
-          if (responseHeadEdge !== 0 && responseHeadEdge !== headsEdgeLocal) {
+          const responseHeadEdge = BigInt(edge.headsEdge?.toString() ?? "0");
+          if (responseHeadEdge !== 0n && responseHeadEdge !== headsEdgeLocal) {
             // 调度记录更新
             await this.scheduleUpdateRecords(tid);
             needPush = true;
             console.debug(`Record update for thread ${tid} scheduled`);
           }
-          if (needPush) {
+          if (needPush || (responseHeadEdge === 0n && headsEdgeLocal !== 0n)) {
             //将本地的所有log的head都上报给对等点
             await this.pushLogsHeadToPeer(tid);
           }

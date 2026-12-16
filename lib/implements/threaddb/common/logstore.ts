@@ -100,7 +100,7 @@ class Logstore implements ILogstore {
     }
 
     // GetThread returns thread info of the given id.
-    async getThread(id: ThreadID):Promise<IThreadInfo> {
+    async getThread(id: ThreadID, strict = false): Promise<IThreadInfo> {
             const sk = await this.keyBook.serviceKey(id);
             if (!sk) {
                 throw Errors.ErrThreadNotFound
@@ -113,7 +113,7 @@ class Logstore implements ILogstore {
                     const i = await this.getLog(id, l);
                     logs.push(i);
                 }catch(err) {
-                    //skip
+                    if (strict) throw err;
                     console.log(err);
                 }
             }
@@ -150,9 +150,10 @@ class Logstore implements ILogstore {
 
     // DeleteThread deletes a thread.
     async deleteThread(id: ThreadID): Promise<void> {
+            // Key-only logs must be included when clearing outstanding pushes.
+            const set = await this.getLogIDs(id);
             await this.keyBook.clearKeys(id);
             await this.metadata.clearMetadata(id);
-            const set = await this.getLogIDs(id);
             for (const l of set) {
                 await this.addrBook.clearAddrs(id, l);
                 await this.headBook.clearHeads(id, l);

@@ -144,17 +144,18 @@ export async function GetEvent(dag: DAGCBOR, id: CID): Promise<NetEvent> {
  * @param node 要解码的节点
  * @returns 解码后的事件
  */
-export async function EventFromNode(eNode: Node): Promise<NetEvent> {
+export async function EventFromNode(eNode: Node | Event): Promise<NetEvent> {
+  if (eNode instanceof Event) return eNode;
   try {
     //取出头部
-    const rawObj = (eNode as any)._obj as any;
+    // structuredClone strips the CID prototype from Node's object cache.
+    const rawObj = dagCBOR.decode<EventObj & { Header?: CID; Body?: CID }>(eNode.rawData());
     const eventObj = {
       header: rawObj.header || rawObj.Header,
       body: rawObj.body || rawObj.Body
     } as EventObj;
-    if (!eventObj || !eventObj.header) {
-      console.error("Invalid EventObj content:", rawObj);
-      throw new Error("Invalid EventObj: missing header");
+    if (!CID.asCID(eventObj.header) || !CID.asCID(eventObj.body)) {
+      throw new Error("Invalid event header or body CID");
     }
     const event = new Event(eNode, eventObj);
     return event;
@@ -246,6 +247,7 @@ export class Event implements NetEvent {
       const blockData = await readBlockBytes((bstore as any).get(this._obj.header, { signal }));
 
       const headerNode = await cbornode.decode(blockData);
+      if (!this._obj.header.equals(headerNode.cid())) throw new Error("Event header CID mismatch");
       this._header = new EventHeader(headerNode);
     }
     try {
@@ -286,7 +288,9 @@ export class Event implements NetEvent {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const block = await readBlockBytes((bstore as any).get(this._obj.body, { signal }));
 
-      this._body = await cbornode.decode(block);
+      const body = await cbornode.decode(block);
+      if (!this._obj.body.equals(body.cid())) throw new Error("Event body CID mismatch");
+      this._body = body;
     }
 
     if (!k) {

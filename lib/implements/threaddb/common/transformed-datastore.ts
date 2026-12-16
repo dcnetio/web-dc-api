@@ -173,7 +173,11 @@ class TransformedTransaction implements Transaction {
 
   async commit(check?: TransactionCommitCheck): Promise<void> {
     if (!check) return this.txn.commit();
-    return this.txn.commit({ ...check, key: this.transform.convert(check.key) });
+    return this.txn.commit({
+      ...check,
+      key: this.transform.convert(check.key),
+      additionalKeys: check.additionalKeys?.map(key => this.transform.convert(key)),
+    });
   }  
 
   discard(): void {  

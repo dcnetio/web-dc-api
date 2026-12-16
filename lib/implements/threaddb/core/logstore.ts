@@ -70,8 +70,12 @@ export interface AddrBook {
 export interface HeadBook {  
   addHead(threadId: ThreadID, peerId: PeerId, head: Head): Promise<void>;  
   addHeads(threadId: ThreadID, peerId: PeerId, heads: Head[]): Promise<void>;  
-  setHead(threadId: ThreadID, peerId: PeerId, head: Head, expected?: Head): Promise<void>;
-  setHeads(threadId: ThreadID, peerId: PeerId, heads: Head[], expected?: Head): Promise<void>;
+  setHead(threadId: ThreadID, peerId: PeerId, head: Head, expected?: Head, queuePush?: boolean, queueApply?: boolean): Promise<void>;
+  setHeads(threadId: ThreadID, peerId: PeerId, heads: Head[], expected?: Head, queuePush?: boolean, queueApply?: boolean): Promise<void>;
+  pendingApplications(threadId: ThreadID): Promise<Array<{ logId: string; head: Head }>>;
+  acknowledgeApplication(threadId: ThreadID, peerId: PeerId, cid: string): Promise<void>;
+  pendingPushes(threadId: ThreadID): Promise<Array<{ logId: string; head: Head }>>;
+  acknowledgePush(threadId: ThreadID, peerId: PeerId, cid: string): Promise<void>;
   heads(threadId: ThreadID, peerId: PeerId): Promise<Head[]>;  
   clearHeads(threadId: ThreadID, peerId: PeerId): Promise<void>;  
   headsEdge(threadId: ThreadID): Promise<bigint>;  
@@ -87,7 +91,7 @@ export interface ILogstore {
   close(): Promise<void>;  
   threads(): Promise<ThreadID[]>;  
   addThread(info: IThreadInfo): Promise<void>;  
-  getThread(threadId: ThreadID): Promise<IThreadInfo>;  
+  getThread(threadId: ThreadID, strict?: boolean): Promise<IThreadInfo>;
   deleteThread(threadId: ThreadID): Promise<void>;  
   addLog(threadId: ThreadID, logInfo: IThreadLogInfo): Promise<void>;  
   getLog(threadId: ThreadID, peerId: PeerId): Promise<IThreadLogInfo>;  

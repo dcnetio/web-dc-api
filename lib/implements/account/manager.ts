@@ -600,7 +600,7 @@ export class AccountManager {
     sk: string,
     remark: string,
     vaccount?: string
-  ): Promise<void> {
+  ): Promise<Uint8Array> {
     if (!this.context.publicKey) {
       throw Errors.ErrAccountPublicKeyIsNull;
     }
@@ -655,7 +655,7 @@ export class AccountManager {
       signature,
       vaccount
     );
-    return;
+    return dbinfocrypto;
   }
 
   /**

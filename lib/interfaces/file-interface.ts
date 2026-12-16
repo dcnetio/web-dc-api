@@ -125,7 +125,7 @@ export interface IFileOperations {
   addFile(
     file: File,
     enkey: string,
-    onUpdateTransmitSize: (status: number, size: number) => void,
+    onUpdateTransmitSize: (status: number, size: number, error?: Error) => void,
     vaccount?: string,
     signal?: AbortSignal,
   ): Promise<[string | null, Error | null]>;

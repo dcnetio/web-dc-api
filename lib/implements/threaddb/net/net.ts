@@ -5,7 +5,6 @@ import {
   peerIdFromString,
 } from "@libp2p/peer-id";
 import { jwtDecode } from "jwt-decode";
-import { extractPublicKeyFromPeerId } from "../../../common/dc-key/keyManager";
 import { keys } from "@libp2p/crypto";
 import { Multiaddr as TMultiaddr, multiaddr } from "@multiformats/multiaddr"; // 多地址库
 import { Head } from "../core/head";
@@ -88,6 +87,18 @@ function newRecord(r: IRecord, id: ThreadID, lid: PeerId): IThreadRecord {
   return new ThreadRecord(r, id, lid);
 }
 
+type PendingPush = {
+  tid: ThreadID;
+  lid: PeerId;
+  rec?: IRecord;
+  cid: CID;
+  key: string;
+  logKey: string;
+  counter: number;
+  attempts: number;
+  nextAttemptAt: number;
+};
+
 // 定义 Network 类
 export class Network implements Net {
   bstore: Blocks;
@@ -107,14 +118,8 @@ export class Network implements Net {
   private recordSyncMutexes: Record<string, AsyncMutex> = {};
   private recentFullRecordPulls: Map<string, number> = new Map();
   private knownLogs: Set<string> = new Set();
-  private pushQueue: Array<{
-    tid: ThreadID;
-    lid: PeerId;
-    rec: IRecord;
-    counter: number;
-    attempts: number;
-    nextAttemptAt: number;
-  }> = [];
+  private pushKeys = new Set<string>();
+  private pushQueue = new Map<string, PendingPush[]>();
   private pushWorkerStarted = false;
 
   constructor(
@@ -634,15 +639,14 @@ export class Network implements Net {
     id: ThreadID,
     recs: Record<string, PeerRecords>,
   ): Promise<void> {
-    // Decode the entire response before acknowledging any record. Application
-    // timestamps can go backwards, while each log must advance in CID order.
+    // Check the response before advancing any log. Preflight warms the record
+    // cache. Only loadRecords persists the blocks after signature verification.
     for (const batch of Object.values(recs)) {
       for (const record of batch.records) {
         const block = await record.getBlock(this.bstore);
         const event = block instanceof Event ? block : await EventFromNode(block as Node);
-        const header = await event.getHeader(this.bstore);
-        const body = await event.getBody(this.bstore);
-        await this.addMany([event, header, body]);
+        await event.getHeader(this.bstore);
+        await event.getBody(this.bstore);
       }
     }
     for (const [logId, batch] of Object.entries(recs)) {
@@ -822,24 +826,35 @@ export class Network implements Net {
         ? netPullingLimit
         : Math.min(netPullingLimit, IOS_RECORD_PULL_LIMIT);
 
+      const repairKey = "record-chain-order-repair-v2";
+      let orderChecked = await this.logstore.metadata.getBool(tid, repairKey);
+      // Empty databases and verified snapshots can consume forward pages
+      // immediately. Legacy data still needs the initial chain check.
+      const forwardStart = initial.empty || (!orderChecked && await this.historyComplete(tid));
+      const checkHeads = async (peer: PeerId) => {
+        await this.syncThreadHeadsFromPeer(tid, peer);
+        if (!orderChecked) {
+          await this.logstore.metadata.putBool(tid, repairKey, true);
+          orderChecked = true;
+        }
+      };
       const syncPeer = async (
         peer: PeerId,
-        offsetsToUpdate: Record<string, any>,
+        offsetsToUpdate: Record<string, Head>,
       ) => {
         let success = false;
-        while (true) {
-          try {
-            const repairKey = "record-chain-order-repair-v2";
-            if (!await this.logstore.metadata.getBool(tid, repairKey)) {
-              await this.syncThreadHeadsFromPeer(tid, peer);
-              await this.logstore.metadata.putBool(tid, repairKey, true);
-              const [latestOffsets] = await this.threadOffsets(tid);
-              Object.assign(offsetsToUpdate, latestOffsets);
-            }
-            if (await this.logstore.metadata.getBool(tid, "record-chain-has-branches")) {
-              await this.syncThreadHeadsFromPeer(tid, peer);
-              return true;
-            }
+        try {
+          if (await this.logstore.metadata.getBool(tid, "record-chain-has-branches")) {
+            await checkHeads(peer);
+            return true;
+          }
+          if (!orderChecked && !forwardStart) {
+            await checkHeads(peer);
+            if (await this.logstore.metadata.getBool(tid, "record-chain-has-branches")) return true;
+            const [latestOffsets] = await this.threadOffsets(tid);
+            Object.assign(offsetsToUpdate, latestOffsets);
+          }
+          while (true) {
             const recs = await this.getRecords(
               [peer],
               tid,
@@ -849,7 +864,7 @@ export class Network implements Net {
             );
 
             if (!Object.values(recs).some(batch => batch.records.length > 0)) {
-              await this.syncThreadHeadsFromPeer(tid, peer);
+              await checkHeads(peer);
               success = true;
               break;
             }
@@ -863,18 +878,17 @@ export class Network implements Net {
             );
             if (!progressed) throw new Error("Database record synchronization made no progress");
             Object.assign(offsetsToUpdate, latestOffsets);
-          } catch (err) {
-            console.warn(`Paged synchronization with peer ${peer} failed:`, err);
-            try {
-              // Sequence indexes can be stale. The advertised CID anchors a
-              // recovery to the physical chain instead of trusting its counter.
-              await this.syncThreadHeadsFromPeer(tid, peer);
-              success = true;
-            } catch (recoveryError) {
-              console.warn(`Head synchronization with peer ${peer} failed:`, recoveryError);
-              success = false;
-            }
-            break;
+          }
+        } catch (err) {
+          console.warn(`Paged synchronization with peer ${peer} failed:`, err);
+          try {
+            // Sequence indexes can be stale. The advertised CID anchors a
+            // recovery to the physical chain instead of trusting its counter.
+            await checkHeads(peer);
+            success = true;
+          } catch (recoveryError) {
+            console.warn(`Head synchronization with peer ${peer} failed:`, recoveryError);
+            success = false;
           }
         }
         return success;
@@ -893,9 +907,9 @@ export class Network implements Net {
           remainingPeers = peers.slice(i + 1);
           break;
         } else {
-          // Add delay to prevent rapid-fire log spam if all peers are failing quickly
-          // 失败后简单等待一下，避免日志刷屏
-          await new Promise((resolve) => setTimeout(resolve, 500));
+          // A failed peer may have committed a prefix. Start the next peer
+          // from that prefix without sleeping or re-requesting old pages.
+          if (i + 1 < peers.length) [offsets] = await this.threadOffsets(tid);
         }
       }
 
@@ -1179,11 +1193,14 @@ export class Network implements Net {
           if (!connected || !connector) throw new Error("Missing connector for database branch recovery");
           const readKey = connector.threadKey?.read();
           if (!readKey) throw new Error("Missing database read key");
+          const logKey = await this.logVerificationKey(tid, log.id);
           for (let i = 0; i < chain.length; i += IOS_RECORD_PULL_LIMIT) {
             const batch = chain.slice(i, i + IOS_RECORD_PULL_LIMIT);
             for (const entry of batch) {
               const value = entry.value();
               const block = await value.getBlock(this.bstore);
+              const signatureError = await value.verify(logKey);
+              if (signatureError) throw signatureError;
               const event = block instanceof Event ? block : await EventFromNode(block as Node);
               const identity = await KeyConverter.publicFromBytes<Ed25519PubKey>(value.pubKey());
               const invalid = await connector.validateNetRecordBody(await event.getBody(this.bstore, readKey), identity);
@@ -1338,6 +1355,14 @@ export class Network implements Net {
     }
   }
 
+  private async logVerificationKey(tid: ThreadID, lid: PeerId): Promise<PublicKey> {
+    const key = lid.publicKey ?? await this.logstore.keyBook.pubKey(tid, lid);
+    if (!key || !peerIdFromPublicKey(key).equals(lid)) {
+      throw new Error("Missing or mismatched database log public key");
+    }
+    return key;
+  }
+
   /**
    * Add records to a thread
    */
@@ -1347,69 +1372,18 @@ export class Network implements Net {
     recs: IRecord[],
     counter: number | undefined,
   ): Promise<void> {
-    // 确保日志在线程信息中存在（自愈逻辑）
-    // 即使 loadRecords 认为记录已存在（chain为空），我们也需要确保 threadInfo 包含该日志
-    // 否则 threadOffsets 不会返回该日志，导致停止同步
-    if (recs.length > 0) {
-      try {
-        const cacheKey = `${tid.toString()}:${lid.toString()}`;
-        if (!this.knownLogs.has(cacheKey)) {
-          const info = await this.logstore.getThread(tid);
-          const exists = info.logs.find(
-            (l) => l.id.toString() === lid.toString(),
-          );
-          if (!exists) {
-            // 尝试从 lid 中提取 pubkey 并验证
-            try {
-              const extractedPubKey = await extractPublicKeyFromPeerId(lid);
-              if (extractedPubKey) {
-                const ed25519ExtractedKey = new Ed25519PubKey(
-                  extractedPubKey.bytes instanceof Uint8Array
-                    ? extractedPubKey.bytes
-                    : (extractedPubKey as any).bytes(),
-                );
-
-                const rec = recs[0]!;
-                let payload: Uint8Array;
-                if (rec.prevID()) {
-                  const blockBytes = rec.blockID().bytes;
-                  const prevBytes = rec.prevID()!.bytes;
-                  payload = new Uint8Array(
-                    blockBytes.length + prevBytes.length,
-                  );
-                  payload.set(blockBytes);
-                  payload.set(prevBytes, blockBytes.length);
-                } else {
-                  payload = rec.pubKey();
-                }
-
-                const verified = await ed25519ExtractedKey.verify(
-                  payload,
-                  rec.sig(),
-                );
-                if (verified) {
-                  await this.logstore.addLog(tid, {
-                    id: lid,
-                    pubKey: ed25519ExtractedKey,
-                    addrs: [],
-                    managed: false, // Adding required property
-                  } as unknown as IThreadLogInfo);
-                  this.knownLogs.add(cacheKey);
-                }
-              }
-            } catch (error) {
-              throw error;
-            }
-            if (!this.knownLogs.has(cacheKey)) {
-              throw new Error(`Cannot register database log ${lid}`);
-            }
-          } else {
-            this.knownLogs.add(cacheKey);
-          }
-        }
-      } catch (err) {
-        throw err;
+    if (!recs.length) return;
+    const cacheKey = tid.toString() + ":" + lid.toString();
+    if (!this.knownLogs.has(cacheKey)) {
+      if (!await this.logstore.keyBook.pubKey(tid, lid)) {
+        const pubKey = await this.logVerificationKey(tid, lid);
+        const first = recs[0]!;
+        await first.getBlock(this.bstore);
+        const invalid = await first.verify(pubKey);
+        if (invalid) throw invalid;
+        await this.logstore.addLog(tid, { id: lid, pubKey, addrs: [], managed: false });
       }
+      this.knownLogs.add(cacheKey);
     }
 
     const [chain, head] = await this.loadRecords(tid, lid, recs, counter);
@@ -1536,12 +1510,15 @@ export class Network implements Net {
 
     // Prepare thread records in the right order
     const tRecords: ThreadRecord[] = [];
+    const logKey = await this.logVerificationKey(tid, lid);
 
     for (let i = chain.length - 1; i >= 0; i--) {
       const r = chain[i]!;
 
       // Get and cache blocks
       const block = await r.getBlock(this.bstore);
+      const invalid = await r.verify(logKey);
+      if (invalid) throw invalid;
       let event: IThreadEvent;
       if (block instanceof Event) {
         event = block;
@@ -1698,6 +1675,9 @@ export class Network implements Net {
       );
 
       // 创建记录收集器
+      // A single peer already returns a sorted page. No merge, second copy
+      // or per-ten-record timer is needed for the login path.
+      let singlePage: Record<string, PeerRecords> | undefined;
       const recordCollector = new RecordCollector();
       let successCount = 0;
 
@@ -1734,7 +1714,10 @@ export class Network implements Net {
               );
 
               successCount++;
-
+              if (peers.length === 1) {
+                singlePage = records;
+                return;
+              }
               if (records) {
                 for (const [logId, rs] of Object.entries(records)) {
                   await recordCollector.batchUpdate(logId, rs);
@@ -1772,8 +1755,7 @@ export class Network implements Net {
                 );
               }
 
-              // 每个任务完成后让出控制权
-              await new Promise((resolve) => setTimeout(resolve, 0));
+              if (peerQueue.length) await new Promise((resolve) => setTimeout(resolve, 0));
             }
           }
         });
@@ -1785,7 +1767,7 @@ export class Network implements Net {
         throw new Error("Failed to get records from all peers");
       }
 
-      return recordCollector.list();
+      return singlePage ?? recordCollector.list();
     } catch (err) {
       throw err;
     }
@@ -1875,7 +1857,12 @@ export class Network implements Net {
 
     // 添加连接器到网络
     this.addConnector(id, con);
-
+    // Queue references only. Opening a local DB never waits for a peer.
+    try {
+      await this.restorePendingPushes(id, info.logs);
+    } catch (err) {
+      console.warn("Could not load pending ThreadDB pushes", err);
+    }
     return con;
   }
 
@@ -1886,10 +1873,15 @@ export class Network implements Net {
    * @param tid 线程ID
    * @returns 日志数组和线程信息
    */
-  async getPbLogs(tid: ThreadID): Promise<[net_pb.pb.ILog[], IThreadInfo]> {
+  async getPbLogs(tid: ThreadID, forSnapshot = false): Promise<[net_pb.pb.ILog[], IThreadInfo]> {
     try {
       // 从存储中获取线程信息
-      const info = await this.logstore.getThread(tid);
+      const info = await this.logstore.getThread(tid, forSnapshot);
+      // Read the heads first. Any local record they include has either been
+      // applied or still has its marker in the same store as the head.
+      if (forSnapshot && (await this.logstore.headBook.pendingApplications(tid)).length) {
+        throw new Error("Snapshot deferred until local records are applied");
+      }
 
       // 创建日志数组
       const logs: net_pb.pb.ILog[] = [];
@@ -1915,7 +1907,7 @@ export class Network implements Net {
    * @param tid 线程ID
    * @param logs 协议缓冲区日志数组
    */
-  async preLoadLogs(tid: ThreadID, logs: net_pb.pb.Log[]): Promise<void> {
+  async preLoadLogs(tid: ThreadID, logs: net_pb.pb.Log[]): Promise<boolean> {
     try {
       // 创建一个与日志数组相同长度的ThreadLogInfo数组
       const lgs: IThreadLogInfo[] = [];
@@ -1925,7 +1917,7 @@ export class Network implements Net {
         lgs.push(await logFromProto(logs[i]!));
       }
       // 调用创建外部日志的方法
-      await this.createExternalLogsIfNotExistForPreload(tid, lgs);
+      return await this.createExternalLogsIfNotExistForPreload(tid, lgs);
     } catch (err) {
       throw new Error(
         `Failed to preload logs: ${
@@ -1991,7 +1983,8 @@ export class Network implements Net {
   async createExternalLogsIfNotExistForPreload(
     tid: ThreadID,
     logs: IThreadLogInfo[],
-  ): Promise<void> {
+  ): Promise<boolean> {
+    let fresh = logs.length > 0;
     const mutex = this.getMutexForThread(tid.toString());
     await mutex.acquire();
     try {
@@ -2009,6 +2002,7 @@ export class Network implements Net {
               );
             }
           } else {
+            fresh = false;
             await this.logstore.addrBook.addAddrs(
               tid,
               log.id,
@@ -2018,10 +2012,12 @@ export class Network implements Net {
           }
         } catch (err: any) {
           if (err.code !== "HEAD_CONFLICT") throw err;
+          fresh = false;
           // A competing tab committed the same log first. Keep its head.
           await this.logstore.addrBook.addAddrs(tid, log.id, log.addrs, PermanentAddrTTL);
         }
       }
+      return fresh;
     } finally {
       mutex.release();
     }
@@ -2038,9 +2034,9 @@ export class Network implements Net {
   async createRecord(
     id: ThreadID,
     body: IPLDNode,
-    options: { token?: ThreadToken; apiToken?: Token } = {},
+    options: { token?: ThreadToken; apiToken?: Token; apply?: () => Promise<void> } = {},
   ): Promise<IThreadRecord> {
-    return this.withThreadWriteLock(id, async () => {
+    const committed = await this.withThreadWriteLock(id, async () => {
       if (this.context.publicKey === undefined) {
         throw new Error("No identity provided for creating record");
       }
@@ -2064,7 +2060,7 @@ export class Network implements Net {
           counter: expectedHead.counter + 1,
         };
         try {
-          await this.logstore.headBook.setHead(id, lg.id, nextHead, expectedHead);
+          await this.logstore.headBook.setHead(id, lg.id, nextHead, expectedHead, !!this.server, !!options.apply);
         } catch (error: any) {
           if (error?.code === "HEAD_CONFLICT") continue;
           throw error;
@@ -2076,6 +2072,38 @@ export class Network implements Net {
       }
       throw new Error("Database log head changed while creating a record");
     });
+    // Dispatch outside the thread lock. A failed reducer or interrupted tab
+    // leaves the exact CID available for replay, even after a remote ACK.
+    if (options.apply) {
+      await options.apply();
+      try {
+        await this.logstore.headBook.acknowledgeApplication(
+          id, committed.logID(), committed.value().cid().toString(),
+        );
+      } catch (error) {
+        // The document is already committed. Replaying its revision is safe.
+        console.warn("Could not clear applied ThreadDB record", error);
+      }
+    }
+    return committed;
+  }
+
+  async restorePendingApplications(id: ThreadID, connector: Connector): Promise<void> {
+    const pending = await this.logstore.headBook.pendingApplications(id);
+    for (const { logId, head } of pending) {
+      if (connector.closed || this.getConnector(id)[0] !== connector) return;
+      if (!head.id) throw new Error("Missing pending application CID");
+      const lid = peerIdFromString(logId);
+      const record = await this.getRecord(id, head.id);
+      if (!head.id.equals(record.cid())) throw new Error("Pending application CID mismatch");
+      await record.getBlock(this.bstore);
+      const invalid = await record.verify(await this.logVerificationKey(id, lid));
+      if (invalid) throw invalid;
+      if (connector.closed || this.getConnector(id)[0] !== connector) return;
+      const failure = await connector.handleNetRecord(newRecord(record, id, lid));
+      if (failure) throw failure;
+      await this.logstore.headBook.acknowledgeApplication(id, lid, head.id.toString());
+    }
   }
 
   /**
@@ -2137,9 +2165,8 @@ export class Network implements Net {
     if (!rk) {
       throw new Error("No read key for thread");
     }
+    // CreateEvent persists the event, header and body before returning.
     const event = await CreateEvent(this.bstore, body as Node, rk);
-    // 将事件保存到存储
-    await this.bstore.put(event.cid(), event.data());
     const rec = await CreateRecord(this.bstore, {
       block: event,
       prev: currentHead.id,
@@ -2151,74 +2178,108 @@ export class Network implements Net {
     return rec;
   }
 
+  private async restorePendingPushes(tid: ThreadID, logs: IThreadLogInfo[]): Promise<void> {
+    if (!this.server) return;
+    const local = new Map(logs.filter(log => log.privKey || log.managed)
+      .map(log => [log.id.toString(), log.id]));
+    if (local.size === 0) return;
+    for (const { logId, head } of await this.logstore.headBook.pendingPushes(tid)) {
+      const lid = local.get(logId);
+      if (lid && head.id) this.queuePush(tid, lid, head.id, head.counter);
+    }
+    if (this.pushQueue.size) this.startPushWorker();
+  }
+
+  private queuePush(tid: ThreadID, lid: PeerId, cid: CID, counter: number, rec?: IRecord) {
+    const logKey = tid.toString() + "/" + lid.toString();
+    const key = logKey + "/" + cid.toString();
+    if (this.pushKeys.has(key)) return;
+    this.pushKeys.add(key);
+    this.insertPush({ tid, lid, rec, cid, key, logKey, counter, attempts: 0, nextAttemptAt: 0 });
+  }
+
+  private insertPush(item: PendingPush) {
+    let queue = this.pushQueue.get(item.logKey);
+    if (!queue) {
+      queue = [];
+      this.pushQueue.set(item.logKey, queue);
+    }
+    // Appends are ordered in the common case. A retry or a recovered
+    // predecessor is inserted before its children.
+    let at = queue.length;
+    while (at > 0 && queue[at - 1].counter > item.counter) at--;
+    queue.splice(at, 0, item);
+  }
+
   // 启动队列处理任务（只需调用一次）
   private startPushWorker() {
     if (this.pushWorkerStarted) return;
     this.pushWorkerStarted = true;
 
-    // 标志，避免重复写入
-    let haveRecordFlag = false;
     const sleep = (ms: number) =>
       new Promise<void>((resolve) => setTimeout(resolve, ms));
 
     const loop = async () => {
-      while (true) {
+      while (this.pushQueue.size > 0) {
         try {
-          if (this.pushQueue.length === 0) {
-            // 按照需求保留1秒等待，方便1秒内的记录积攒后处理或保持Worker活跃
-            await sleep(1000);
-            if (this.pushQueue.length === 0) continue;
-          }
-
           const now = Date.now();
-          const readyIndex = this.pushQueue.findIndex(
-            (queued) =>
-              queued.nextAttemptAt <= now &&
-              !this.pushQueue.some(
-                (other) =>
-                  other !== queued &&
-                  other.tid.toString() === queued.tid.toString() &&
-                  other.lid.toString() === queued.lid.toString() &&
-                  other.counter < queued.counter,
-              ),
-          );
-          if (readyIndex < 0) {
-            const nextAttemptAt = Math.min(
-              ...this.pushQueue.map((queued) => queued.nextAttemptAt),
-            );
+          // Only inspect the first task of each log. Rotate the selected
+          // log so a backlog cannot monopolize the worker.
+          let item: PendingPush | undefined;
+          let nextAttemptAt = Infinity;
+          for (const [key, queue] of this.pushQueue) {
+            const due = queue[0].nextAttemptAt;
+            if (due <= now) {
+              item = queue.shift();
+              this.pushQueue.delete(key);
+              if (queue.length) this.pushQueue.set(key, queue);
+              break;
+            }
+            nextAttemptAt = Math.min(nextAttemptAt, due);
+          }
+          if (!item) {
             await sleep(Math.min(1000, Math.max(1, nextAttemptAt - now)));
             continue;
           }
-          const [item] = this.pushQueue.splice(readyIndex, 1);
-          if (!item) continue;
 
           try {
-            if (!haveRecordFlag) {
+            if (item.counter === 1) {
               await this.logstore.metadata.putString(
                 item.tid,
                 "local_log_no_record_flag",
                 "",
               );
-              haveRecordFlag = true;
             }
-            await this._doPushRecord(
-              item.tid,
-              item.lid,
-              item.rec,
-              item.counter,
-            );
+            if (!item.rec) {
+              const key = await this.logstore.keyBook.serviceKey(item.tid);
+              if (!key) throw new Error("Missing service key for pending push");
+              const record = await GetRecord(this.dagService, item.cid, SymmetricKey.fromSymKey(key), true);
+              if (record.cid().toString() !== item.cid.toString()) {
+                throw new Error("Pending record CID mismatch");
+              }
+              item.rec = record;
+            }
+            await this._doPushRecord(item.tid, item.lid, item.rec, item.counter);
+            try {
+              await this.logstore.headBook.acknowledgePush(item.tid, item.lid, item.cid.toString());
+            } catch (err) {
+              // A lost local ACK can only cause an idempotent replay.
+              console.warn("Could not clear confirmed ThreadDB push", err);
+            }
+            this.pushKeys.delete(item.key);
           } catch (err) {
             item.attempts += 1;
             if (item.attempts < 6) {
               const retryDelay = Math.min(30_000, 500 * 2 ** (item.attempts - 1));
               item.nextAttemptAt = Date.now() + retryDelay;
-              this.pushQueue.push(item);
+              this.insertPush(item);
               console.warn(
                 `pushRecord failed, retry ${item.attempts}/5 in ${retryDelay}ms:`,
                 err,
               );
             } else {
-              console.warn("pushRecord failed after 5 retries:", err);
+              this.pushKeys.delete(item.key);
+              console.warn("Push deferred until ThreadDB reopen or sync", err);
             }
           }
         } catch (err) {
@@ -2230,9 +2291,9 @@ export class Network implements Net {
 
     loop().catch((err) => {
       console.warn("push worker stopped unexpectedly:", err);
+    }).finally(() => {
       this.pushWorkerStarted = false;
-      // 异常退出尝试重启
-      this.startPushWorker();
+      if (this.pushQueue.size > 0) this.startPushWorker();
     });
   }
 
@@ -2318,14 +2379,7 @@ export class Network implements Net {
     rec: IRecord,
     counter: number,
   ): Promise<void> {
-    this.pushQueue.push({
-      tid,
-      lid,
-      rec,
-      counter,
-      attempts: 0,
-      nextAttemptAt: 0,
-    });
+    this.queuePush(tid, lid, rec.cid(), counter, rec);
     this.startPushWorker();
   }
 
@@ -2337,6 +2391,7 @@ export class Network implements Net {
     try {
       // 获取threaddb 信息
       const info = await this.logstore.getThread(tid);
+      await this.restorePendingPushes(tid, info.logs);
 
       // 收集所有日志的地址
       const addrs: TMultiaddr[] = [];

@@ -16,6 +16,8 @@ import { tmetaBase } from './metadata';
 
 const hbBase = new Key('/thread/heads');
 const hbEdge = new Key('/thread/heads:edge');
+const pushBase = new Key('/thread/pending-push-v1');
+const applyBase = new Key('/thread/pending-apply-v1');
 type LogHead = {
   logId: string;
   head: Head;
@@ -55,11 +57,11 @@ export class DsHeadBook implements HeadBook {
         });
     }
 
-    async setHead(tid: ThreadID, pid: PeerId, head: Head, expected?: Head): Promise<void> {
-        return this.setHeads(tid, pid, [head], expected);
+    async setHead(tid: ThreadID, pid: PeerId, head: Head, expected?: Head, queuePush = false, queueApply = false): Promise<void> {
+        return this.setHeads(tid, pid, [head], expected, queuePush, queueApply);
     }
 
-    async setHeads(tid: ThreadID, pid: PeerId, heads: Head[], expected?: Head): Promise<void> {
+    async setHeads(tid: ThreadID, pid: PeerId, heads: Head[], expected?: Head, queuePush = false, queueApply = false): Promise<void> {
         const txn = await this.ds.newTransactionExtended(false);
         try {
             const key = dsLogKey(tid, pid, hbBase);
@@ -82,6 +84,18 @@ export class DsHeadBook implements HeadBook {
             // Store the existing sequence checkpoint alongside the head. A
             // failed comparison or quota error must roll both writes back.
             const next = heads[0];
+            // Only local appends create upload work. Each CID has its own
+            // marker so a delayed ACK cannot clear a subsequent append.
+            if (queuePush || queueApply) {
+                if (!expected || heads.length !== 1 || !next?.id || !Number.isSafeInteger(next.counter) ||
+                    next.counter !== expected.counter + 1 || next.counter < 1) {
+                    throw new Error("Invalid local push head");
+                }
+                const cid = new Key(next.id.toString());
+                if (queuePush) await txn.put(dsLogKey(tid, pid, pushBase).child(cid), recordBytes);
+                // A remote ACK says nothing about local document application.
+                if (queueApply) await txn.put(dsLogKey(tid, pid, applyBase).child(cid), recordBytes);
+            }
             if (expected && heads.length === 1 && next?.id && next.counter > 0 && next.counter % 10000 === 0) {
                 const point = dsLogKey(tid, pid, tmetaBase).child(new Key(String(next.counter)));
                 await txn.put(point, next.id.bytes);
@@ -125,10 +139,60 @@ export class DsHeadBook implements HeadBook {
         }
     }
 
+    async pendingPushes(tid: ThreadID): Promise<LogHead[]> {
+        return this.pendingHeads(tid, pushBase);
+    }
+
+    async pendingApplications(tid: ThreadID): Promise<LogHead[]> {
+        return this.pendingHeads(tid, applyBase);
+    }
+
+    private async pendingHeads(tid: ThreadID, base: Key): Promise<LogHead[]> {
+        const prefix = dsThreadKey(tid, base).toString() + "/";
+        const pending: LogHead[] = [];
+        const txn = await this.ds.newTransactionExtended(true);
+        try {
+            for await (const entry of txn.query({ prefix })) {
+                const path = entry.key.toString();
+                if (!path.startsWith(prefix)) continue;
+                const [logId, cid] = path.slice(prefix.length).split('/');
+                const { heads } = deserializeHeadBookRecord(new TextDecoder().decode(entry.value));
+                const head = heads[0];
+                if (heads.length !== 1 || !logId || !cid || head?.id?.toString() !== cid ||
+                    !Number.isSafeInteger(head.counter) || head.counter < 1) {
+                    throw new Error("Invalid pending record metadata");
+                }
+                pending.push({ logId, head });
+            }
+        } finally {
+            txn.discard();
+        }
+        return pending.sort((a, b) => a.head.counter - b.head.counter);
+    }
+
+    async acknowledgePush(tid: ThreadID, pid: PeerId, cid: string): Promise<void> {
+        const key = dsLogKey(tid, pid, pushBase).child(new Key(cid));
+        await this.withTransaction(txn => txn.delete(key));
+    }
+
+    async acknowledgeApplication(tid: ThreadID, pid: PeerId, cid: string): Promise<void> {
+        const key = dsLogKey(tid, pid, applyBase).child(new Key(cid));
+        await this.withTransaction(txn => txn.delete(key));
+    }
+
     async clearHeads(tid: ThreadID, pid: PeerId): Promise<void> {
         const txn = await this.ds.newTransactionExtended(false);
         try {
             const key = dsLogKey(tid, pid, hbBase);
+            const pending: Key[] = [];
+            for (const base of [pushBase, applyBase]) {
+                const prefix = dsLogKey(tid, pid, base).toString() + "/";
+                for await (const entry of txn.query({ prefix })) {
+                    const path = entry.key.toString();
+                    if (path.startsWith(prefix)) pending.push(new Key(path));
+                }
+            }
+            for (const path of pending) await txn.delete(path);
             await txn.delete(key);
             await this.invalidateEdge(txn, tid);
             await txn.commit();

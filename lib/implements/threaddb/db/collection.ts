@@ -1529,8 +1529,9 @@ async modifiedSince(time: number): Promise<InstanceID[]> {
       if (!node) {
         return;
       }
-      await this.collection.db.connector?.createNetRecord(node, this.token);
-      await this.collection.db.dispatcher?.dispatch(events);
+      const { connector, dispatcher } = this.collection.db;
+      if (!connector || !dispatcher) throw new Error("Database is not connected");
+      await connector.createNetRecord(node, this.token, () => dispatcher.dispatch(events));
       this.committed = true;
     } catch (err) {
       throw new Error(`Commit failed: ${err instanceof Error ? err.message : String(err)}`);

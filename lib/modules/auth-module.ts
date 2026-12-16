@@ -1144,13 +1144,19 @@ export class AuthModule implements DCModule, IAuthOperations {
     vaccount?: string,
   ): Promise<Error | null> {
     try {
-      this.assertInitialized();
-      const accountManager = new AccountManager(this.context);
-      await accountManager.setUserDefaultDB(threadId, rk, sk, remark, vaccount);
+      await this.submitUserDefaultDB(threadId, rk, sk, remark, vaccount);
       return null;
     } catch (error) {
       return error as Error;
     }
+  }
+
+  /** @internal Return the exact encrypted configuration for read-back confirmation. */
+  async submitUserDefaultDB(
+    threadId: string, rk: string, sk: string, remark: string, vaccount?: string,
+  ): Promise<Uint8Array> {
+    await this.assertInitialized();
+    return new AccountManager(this.context).setUserDefaultDB(threadId, rk, sk, remark, vaccount);
   }
 
   /**

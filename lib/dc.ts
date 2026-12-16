@@ -1110,17 +1110,18 @@ export class DC implements DCContext {
                           if (this.dbThreadId !== threadid) return;
                           const digest = bytesToHex(await sha256(fileBytes));
                           const remark = `${fileId}|${counts}|v1:${digest}`;
-                          await this.setUserDefaultDB(
+                          const confirmed = await this.setUserDefaultDB(
                             this,
                             threadid,
                             rk,
                             sk,
                             remark,
                           );
-                          logger.info(
-                            "用户数据库已成功导出并更新至 DC, 最新文件ID: " +
-                              fileId,
-                          );
+                          if (confirmed) {
+                            logger.info("用户数据库快照已更新至 DC，文件 ID " + fileId);
+                          } else {
+                            logger.warn("快照文件已上传，但尚未确认账户已关联本次快照");
+                          }
                         }
                       }
                     }
@@ -1143,6 +1144,7 @@ export class DC implements DCContext {
               return [dbinfo, null];
             } else if (threadid != "") {
               //本地数据库不存在,从DC同步
+              let snapshotReady = false;
               const syncError = await this.db.syncDbFromDC(
                 threadid,
                 dbName,
@@ -1154,18 +1156,28 @@ export class DC implements DCContext {
                 fid,
                 !this.isIOSBrowser(),
                 threadDBInfos[5],
+                () => { snapshotReady = true; },
               );
               if (syncError) return [null, syncError];
               const [dbinfo, error] = await this.db.getDBInfo(threadid);
               if (dbinfo != null && !error) {
                 this.dbThreadId = dbinfo.id;
+                // Let the home page read the verified snapshot immediately.
+                // Use the same in-flight refresh as the UI, including on iOS.
+                const catchUp = snapshotReady
+                  ? this.db.refreshDBFromDC(threadid, !this.isIOSBrowser())
+                      .catch((error: Error) => error)
+                  : undefined;
                 this.runPostLoginMaintenance(threadid, async (isIOS) => {
                   if (this.dbThreadId !== threadid) {
                     logger.info("跳过已失效会话的数据库维护");
                     return;
                   }
-                  // 本地库刚建立完成时同样先扩容，再进行后续刷新。
                   await this.autoExpandDBSpace(this, threadid);
+                  if (this.dbThreadId !== threadid) return;
+                  // Retry a failed early refresh after capacity maintenance.
+                  if (catchUp && !(await catchUp)) return;
+                  if (this.dbThreadId !== threadid) return;
                   const refreshErr = await this.db!.refreshDBFromDC(
                     threadid,
                     !isIOS,
@@ -1256,45 +1268,41 @@ export class DC implements DCContext {
     sk: string,
     remark?: string,
   ): Promise<boolean> {
-    // 加到用户信息上
     try {
-      if (!dc.auth) {
-        return false;
-      }
-      await dc.auth.setUserDefaultDB(DBThreadid, rk, sk, remark || "");
-    } catch (error) {
+      const auth = dc.auth;
+      if (!auth) return false;
+      const expected = await auth.submitUserDefaultDB(DBThreadid, rk, sk, remark || "");
+      return await this.checkSetUserDefaultDB(dc, expected);
+    } catch {
       return false;
     }
-    // 循环获取用户信息，是否存在db,true成功
-    const res = await this.checkSetUserDefaultDB(dc);
-    return res;
   }
 
-  // 判断是否设置用户默认DB
-  private async checkSetUserDefaultDB(dc: DC): Promise<boolean> {
-    return new Promise(async (resolve) => {
-      let intervalNum = 0; // 定时判断是否绑定成功
-      // 初始化定时器
-      let interval = setInterval(async () => {
-        intervalNum++;
-        if (intervalNum > 20) {
-          // 超时停止定时任务
-          interval ? clearInterval(interval) : "";
-          intervalNum = 0;
-          resolve(false);
-        }
-        // 获取用户信息，判断空间有效期是否延长
-        if (dc.auth) {
-          const [user, err] = await dc.auth.refreshUserInfo();
-          if (!err && user && user.dbConfig) {
-            // 绑定成功停止定时任务
-            interval ? clearInterval(interval) : "";
-            intervalNum = 0;
-            resolve(true);
-          }
-        }
-      }, 1000);
+  // Compare the exact submitted ciphertext. A previous configuration can
+  // remain visible until the chain updates. No wallet decryption is needed.
+  private async checkSetUserDefaultDB(dc: DC, expected: Uint8Array): Promise<boolean> {
+    if (!expected?.length) return false;
+    const auth = dc.auth;
+    if (!auth) return false;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<null>(resolve => {
+      timeout = setTimeout(() => resolve(null), 20_000);
     });
+    try {
+      for (let attempt = 0; attempt < 20; attempt++) {
+        if (dc.auth !== auth) return false;
+        const result = await Promise.race([auth.refreshUserInfo(), expired]);
+        if (!result || dc.auth !== auth) return false;
+        const [user, error] = result;
+        const actual = user?.dbConfigRaw;
+        if (!error && actual?.length === expected.length &&
+            actual.every((byte, i) => byte === expected[i])) return true;
+        if (attempt < 19) await new Promise<void>(resolve => setTimeout(resolve, 1000));
+      }
+      return false;
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 
   /**

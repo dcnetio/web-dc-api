@@ -260,6 +260,9 @@ export class DBManager {
           if (err) {
             continue;
           }
+          // A closed tab can leave committed batches without their revisions
+          // or heads. Let the next login resume the file import first.
+          if (await store.has(new Key("/snapshot-import-v1"))) continue;
           const db = await ThreadDb.newDB(store, this.network, id, opts);
           // Add to map of databases
           this.dbs.set(id.toString(), db);
@@ -392,7 +395,8 @@ export class DBManager {
   async newDBFromAddr(
     addr: ThreadMuliaddr,
     key: ThreadKey,
-    opts: NewOptions = {}
+    opts: NewOptions = {},
+    onVerifiedSnapshot?: () => void,
   ): Promise<ThreadDb> {
     const id = addr.id;
 
@@ -428,12 +432,13 @@ export class DBManager {
         throw Errors.ErrFileNotFound;
       }
 
-      await this.preloadDBFromReader(
+      const verified = await this.preloadDBFromReader(
         tctx,
         fileStream.createReadableStream(),
         addr,
         key,
-        opts
+        opts,
+        fileStream.getSize(),
       );
 
       const db = this.dbs.get(id.toString());
@@ -441,7 +446,11 @@ export class DBManager {
         throw new Error("DB preload failed to register");
       }
 
-      if (opts.block) {
+      // Only the login caller can take over the incremental pull. Explicit
+      // blocking syncs and incomplete/legacy restores still wait for the peer.
+      if (verified && onVerifiedSnapshot) {
+        onVerifiedSnapshot();
+      } else if (opts.block) {
         await this.network.pullThread(id, pullThreadBackgroundTimeout, {
           token: opts.token,
         });
@@ -641,7 +650,7 @@ export class DBManager {
       const existing = await this.network.getThread(tID);
       if (existing.key?.toString() !== threadKey.toString()) throw new Error("Database key mismatch");
       if (block) await this.network.pullThread(tID, pullThreadBackgroundTimeout, {});
-      else await this.pullThreadBackground(tID);
+      else void this.pullThreadBackground(tID);
       return;
     }
     if (this.dc.dcNodeClient == null) {
@@ -669,7 +678,8 @@ export class DBManager {
       fileStream.createReadableStream(),
       threadMultiaddr,
       threadKey,
-      dbOpts
+      dbOpts,
+      fileStream.getSize(),
     );
   }
 
@@ -693,6 +703,37 @@ export class DBManager {
     }
   }
 
+  // Finish remote I/O and validate the exact bytes before registering a DB,
+  // taking its write lock, or exposing any rows. The Blob can be disk-backed.
+  private async stageSnapshot(
+    stream: ReadableStream<Uint8Array>, size?: number, digest?: string, signal?: AbortSignal,
+  ): Promise<Blob> {
+    if (size !== undefined && (!Number.isSafeInteger(size) || size <= 0)) {
+      await stream.cancel().catch(() => undefined);
+      throw new Error("Invalid snapshot size");
+    }
+    if (digest && !/^v1:[a-f0-9]{64}$/.test(digest)) {
+      await stream.cancel().catch(() => undefined);
+      throw new Error("Invalid snapshot digest");
+    }
+    const hash = digest ? snapshotHash.create() : undefined;
+    let received = 0;
+    const checked = stream.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        received += chunk.byteLength;
+        if (size !== undefined && received > size) throw new Error("Snapshot exceeds declared size");
+        hash?.update(chunk);
+        controller.enqueue(chunk);
+      },
+    }), { signal });
+    const file = await new Response(checked).blob();
+    if (!received || file.size !== received || (size !== undefined && received !== size)) {
+      throw new Error("Incomplete snapshot file");
+    }
+    if (hash && "v1:" + bytesToHex(hash.digest()) !== digest) throw new Error("Snapshot digest mismatch");
+    return file;
+  }
+
   /**
    * 从读取器预加载数据库
    * @param ctx 上下文
@@ -706,8 +747,9 @@ export class DBManager {
     ioReader: ReadableStream<Uint8Array>,
     addr: ThreadMuliaddr,
     key: ThreadKey,
-    opts: NewOptions = {}
-  ): Promise<void> {
+    opts: NewOptions = {},
+    fileSize?: number,
+  ): Promise<boolean> {
     console.debug("manager: preloading db from reader");
     let id: ThreadID;
     try {
@@ -728,6 +770,11 @@ export class DBManager {
     // 验证密钥
     if (key.defined() && !key.canRead()) {
       throw Errors.ErrThreadReadKeyRequired;
+    }
+    if (fileSize !== undefined || opts.snapshotDigest) {
+      const file = await this.stageSnapshot(ioReader, fileSize, opts.snapshotDigest, ctx.signal);
+      if (this.dbs.has(id.toString())) throw Errors.ErrDBExists;
+      ioReader = file.stream();
     }
     const reusedThread = await this.attachSnapshotThread(addr, key, opts);
 
@@ -753,6 +800,15 @@ export class DBManager {
       throw err;
     }
 
+    const importKey = new Key("/snapshot-import-v1");
+    const interrupted = await store.has(importKey);
+    const resumeSameFile = interrupted && !!opts.snapshotDigest &&
+      new TextDecoder().decode(await store.get(importKey)) === opts.snapshotDigest;
+    if (!reusedThread && !interrupted) {
+      // Persist before the first schema or document write, outside /db/.
+      await store.put(importKey, new TextEncoder().encode(opts.snapshotDigest || ""));
+    }
+
     // 创建新数据库
     let db: ThreadDb;
     try {
@@ -770,11 +826,7 @@ export class DBManager {
       throw err;
     }
 
-    // 添加数据库到管理器
-    // await this.lock.acquire('dbs', async () => {
-    this.dbs.set(id.toString(), db);
-    // });
-
+    // Keep the DB private until documents, indexes and heads are ready.
     try {
       // 导入数据库状态
       const readKey = key.read();
@@ -828,17 +880,18 @@ export class DBManager {
 
       // Publish snapshot heads only after every document and index has committed.
       const verified = await this.importDBStateFromReader(id, lineReader, readKey,
-        stateValue, opts.snapshotDigest);
-      await this.network.preLoadLogs(id, pbLogs);
-      if (verified && !reusedThread && pbLogs.length) {
-        await this.network.markSnapshotComplete(id);
-      }
+        stateValue, opts.snapshotDigest, db, resumeSameFile);
+      const freshHeads = await this.network.preLoadLogs(id, pbLogs);
+      const ready = verified && !reusedThread && freshHeads && pbLogs.length > 0;
+      if (ready) await this.network.markSnapshotComplete(id);
+      if (!reusedThread || interrupted) await store.delete(importKey);
+      if (this.dbs.has(id.toString())) throw Errors.ErrDBExists;
+      this.dbs.set(id.toString(), db);
+      return !!ready;
 
     } catch (err: any) {
       console.error(`🚨 Fatal error during database preload: ${err instanceof Error ? err.message : err}`);
-      // Another tab may already be using this thread. Preserve its history
-      // and the committed rows so an interrupted import can be retried.
-      this.dbs.delete(id.toString());
+      // Never remove a different instance registered during the import.
       try {
         await db.close();
       } catch (closeError) {
@@ -876,7 +929,7 @@ export class DBManager {
     let logs: net_pb.pb.ILog[];
     let threadInfo: ThreadInfo;
 
-    [logs, threadInfo] = await this.network.getPbLogs(tId);
+    [logs, threadInfo] = await this.network.getPbLogs(tId, true);
 
     // Build log state string
     for (let i = 0; logs && i < logs.length; i++) {
@@ -969,18 +1022,81 @@ export class DBManager {
     lineReader: LineReader,
     readKey: SymmetricKey,
     header?: string,
-    expectedDigest?: string
+    expectedDigest?: string,
+    target?: ThreadDb,
+    resumeSameFile = false,
   ): Promise<boolean> {
     const hash = header && expectedDigest && /^v1:[a-f0-9]{64}$/.test(expectedDigest)
       ? snapshotHash.create().update(new TextEncoder().encode(header + "\n")) : undefined;
-    const db = this.dbs.get(id.toString());
+    const db = target ?? this.dbs.get(id.toString());
     if (!db) throw Errors.ErrDBNotFound;
 
     const apply = async () => {
       const indexFunc = db.defaultIndexFunc();
       const pendingHeads: string[] = [];
-      const pendingRevisions: { key: Key; value: Uint8Array }[] = [];
+      type SnapshotRow = { key: Key; value: Uint8Array; collection?: string; revisionKey?: Key };
+      const pendingRevisions: SnapshotRow[] = [];
       const preservedDocuments = new Set<string>();
+      const batchSize = 32;
+      const batch: SnapshotRow[] = [];
+      let batchBytes = 0;
+
+      // Stage indexes in stream order so rows sharing an index see prior
+      // changes. Recheck all document and tombstone keys inside the IDB write.
+      const writeRows = async (rows: SnapshotRow[]): Promise<void> => {
+        if (!rows.length) return;
+        const txn = await db.datastore.newTransactionExtended(false);
+        const guards: Key[] = [];
+        const staged = new Set<string>();
+        try {
+          const exists = await Promise.all(rows.map(async ({ key, revisionKey }) => {
+            const [doc, revision] = await Promise.all([txn.has(key), revisionKey && txn.has(revisionKey)]);
+            return doc || revision;
+          }));
+          for (const [i, row] of rows.entries()) {
+            const { key, value, collection, revisionKey } = row;
+            const path = key.toString();
+            if (exists[i] || staged.has(path)) {
+              // Retry after a crash between the document and revision batches.
+              // Never attach an old revision to a changed or deleted document.
+              if (resumeSameFile && exists[i] && revisionKey && !await txn.has(revisionKey)) {
+                const current = await txn.get(key);
+                if (current?.length === value.length && current.every((byte, j) => byte === value[j])) continue;
+              }
+              preservedDocuments.add(path.replace("/db/event-revisions/", "/db/collection/"));
+              continue;
+            }
+            staged.add(path);
+            guards.push(key);
+            if (revisionKey) guards.push(revisionKey);
+            await txn.put(key, value);
+            if (collection) await indexFunc(collection, key, txn, undefined, value);
+          }
+          if (!guards.length) {
+            txn.discard();
+            return;
+          }
+          await txn.commit({
+            key: guards[0]!,
+            additionalKeys: guards.slice(1),
+            validate(stored) {
+              if (stored !== undefined) {
+                throw Object.assign(new Error("Snapshot row changed during import"), { code: "SNAPSHOT_CONFLICT" });
+              }
+            },
+          });
+        } catch (error: any) {
+          txn.discard();
+          if (error.code !== "SNAPSHOT_CONFLICT") throw error;
+          if (rows.length === 1) {
+            preservedDocuments.add(rows[0]!.key.toString().replace("/db/event-revisions/", "/db/collection/"));
+            return;
+          }
+          // A concurrent edit rolls back the entire batch, including indexes.
+          // Retry only this batch row by row to keep unrelated records.
+          for (const row of rows) await writeRows([row]);
+        }
+      };
       while (true) {
         const row = await lineReader.readLine();
         if (row === null) break;
@@ -1014,56 +1130,21 @@ export class DBManager {
           ? parts[3] : undefined;
         const revisionKey = collection
           ? new Key(`/db/event-revisions/${collection}/${parts[4]}`) : undefined;
-        const txn = await db.datastore.newTransactionExtended(false);
-        try {
-          if (await txn.has(setKey) || (revisionKey && await txn.has(revisionKey))) {
-            preservedDocuments.add(setKey.toString());
-            await txn.discard();
-            continue;
-          }
-          await txn.put(setKey, value);
-          if (collection) await indexFunc(collection, setKey, txn, undefined, value);
-          await txn.commit({
-            key: revisionKey || setKey,
-            validate(stored) {
-              if (stored) {
-                const error = new Error("Snapshot row changed during import");
-                (error as any).code = "SNAPSHOT_CONFLICT";
-                throw error;
-              }
-            },
-          });
-        } catch (error: any) {
-          await txn.discard();
-          if (error.code !== "SNAPSHOT_CONFLICT") throw error;
-          preservedDocuments.add(setKey.toString());
+        batch.push({ key: setKey, value, collection, revisionKey });
+        batchBytes += value.byteLength;
+        if (batch.length >= batchSize || batchBytes >= 1024 * 1024) {
+          await writeRows(batch.splice(0));
+          batchBytes = 0;
         }
       }
+      await writeRows(batch);
 
       if (hash && "v1:" + bytesToHex(hash.digest()) !== expectedDigest) {
         throw new Error("Snapshot digest mismatch");
       }
-      for (const { key, value } of pendingRevisions) {
-        const documentKey = key.toString().replace("/db/event-revisions/", "/db/collection/");
-        if (preservedDocuments.has(documentKey)) continue;
-        const txn = await db.datastore.newTransactionExtended(false);
-        try {
-          await txn.put(key, value);
-          await txn.commit({
-            key,
-            validate(stored) {
-              if (stored) {
-                const error = new Error("Local revision takes precedence over snapshot");
-                (error as any).code = "SNAPSHOT_CONFLICT";
-                throw error;
-              }
-            },
-          });
-        } catch (error: any) {
-          await txn.discard();
-          if (error.code !== "SNAPSHOT_CONFLICT") throw error;
-          preservedDocuments.add(documentKey);
-        }
+      for (let i = 0; i < pendingRevisions.length; i += batchSize) {
+        await writeRows(pendingRevisions.slice(i, i + batchSize).filter(({ key }) =>
+          !preservedDocuments.has(key.toString().replace("/db/event-revisions/", "/db/collection/"))));
       }
       for (const head of pendingHeads) {
         await (this.network as any).logstore.metadata.putBool(id, `/preloaded_head/${head}`, true);
@@ -1214,6 +1295,7 @@ export class DBManager {
     fid?: string,
     multiPeersFlag: boolean = true,
     snapshotDigest?: string,
+    onVerifiedSnapshot?: () => void,
   ): Promise<Error | null> {
     try {
       const tID = await this.decodeThreadId(threadid);
@@ -1227,7 +1309,7 @@ export class DBManager {
         const existing = await this.network.getThread(tID);
         if (existing.key?.toString() !== threadKey.toString()) throw new Error("Database key mismatch");
         if (block) await this.network.pullThread(tID, pullThreadBackgroundTimeout, {});
-        else await this.pullThreadBackground(tID);
+        else void this.pullThreadBackground(tID);
         return null;
       }
       let connectedFlag = false;
@@ -1284,7 +1366,7 @@ export class DBManager {
       };
 
       const threadMultiaddr = new ThreadMuliaddr(dbMultiAddr, tID);
-      await this.newDBFromAddr(threadMultiaddr, threadKey, dbOpts);
+      await this.newDBFromAddr(threadMultiaddr, threadKey, dbOpts, onVerifiedSnapshot);
       return null;
     } catch (error) {
       const errMsg = (error as any).message;

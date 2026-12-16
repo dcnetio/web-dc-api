@@ -254,6 +254,7 @@ export class DatabaseModule implements DCModule, IDatabaseOperations {
     fid?: string,
     multiPeersFlag: boolean = true,
     snapshotDigest?: string,
+    onVerifiedSnapshot?: () => void,
   ): Promise<Error|null> {
    
     try {
@@ -277,6 +278,7 @@ export class DatabaseModule implements DCModule, IDatabaseOperations {
         fid,
         multiPeersFlag,
         snapshotDigest,
+        onVerifiedSnapshot,
       );
       
       if (syncErr) {

@@ -271,7 +271,9 @@ export class FileModule implements DCModule, IFileOperations {
   async addFile(
     file: File,
     enkey: string,
-    onUpdateTransmitSize: (status: number, size: number) => void,
+    onUpdateTransmitSize: (status: number, size: number, error?: Error) => void,
+    vaccount?: string,
+    signal?: AbortSignal,
   ): Promise<[string | null, Error | null]> {
     try {
       this.assertInitialized();
@@ -282,6 +284,8 @@ export class FileModule implements DCModule, IFileOperations {
         file,
         enkey,
         onUpdateTransmitSize,
+        vaccount,
+        signal,
       );
       return res;
     } catch (error) {

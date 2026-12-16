@@ -2,7 +2,7 @@
 import type { CID } from 'multiformats/cid'  
 import {ThreadID} from '@textile/threads-id'
 import type { PeerId } from "@libp2p/interface";
-import type { PublicKey as CryptoPubKey } from '@libp2p/interface-keys'  
+import type { PublicKey as CryptoPubKey } from '@libp2p/interface'
 import { DAGCBOR} from '@helia/dag-cbor'
 import { IPLDNode } from './core'
 import { Blocks } from 'helia';

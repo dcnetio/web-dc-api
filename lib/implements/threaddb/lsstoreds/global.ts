@@ -29,7 +29,7 @@ export async function uniqueThreadIds(
     prefix: Key,  
     extractor: (result: Key) => string  
 ): Promise<ThreadID[]> {  
-    const q: KeyQuery = { prefix: prefix.toString() };  
+    const q: KeyQuery = { prefix: prefix.toString() + "/" };
     const results = await ds.queryKeys(q);  
     
     const idSet = new Set<string>();  
@@ -48,7 +48,7 @@ export async function uniqueLogIds(
     prefix: Key,  
     extractor: (result: Key) => string  
 ): Promise<PeerId[]> {  
-    const q: KeyQuery = { prefix: prefix.toString() };  
+    const q: KeyQuery = { prefix: prefix.toString() + "/" };
     const results = ds.queryKeys(q);  
     
     const idSet = new Set<string>();  

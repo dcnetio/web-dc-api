@@ -14,7 +14,7 @@ const sourceFiles = {
   IDBDatastoreAdapter: 'common/idbstore-adapter.ts', DsHeadBook: 'lsstoreds/headbook.ts',
   TransformedTransaction: 'common/transformed-datastore.ts',
   DatabaseModule: '../../modules/database-module.ts',
-  DBManager: 'dbmanager.ts', DBGrpcClient: 'net/grpcClient.ts',
+  DBManager: 'dbmanager.ts', DBClient: 'dbclient.ts', DBGrpcClient: 'net/grpcClient.ts',
 };
 const variants = [
   ['source', (name) => new URL('../../lib/implements/threaddb/' + sourceFiles[name], import.meta.url)],
@@ -134,6 +134,123 @@ const event = (timestamp, action, document, instanceID = 'app') => ({
 });
 
 for (const [variant, fileFor] of variants) {
+  test(`${variant} missing-log timeout reaches the retry handler`, async () => {
+    const Client = methods(fileFor, 'DBGrpcClient', ['pushLogToPeer'], {
+      setTimeout(fn) { queueMicrotask(fn); return 1; }, clearTimeout() {},
+    });
+    await assert.rejects(new Client().pushLogToPeer(id('t'), id('l'), {
+      getLog() { return new Promise(() => {}); },
+    }), /Getting log information timed out/);
+  });
+
+  test(`${variant} edge exchange distinguishes adjacent uint64 heads and empty replicas`, async () => {
+    const local = 1n << 60n;
+    let remote = local;
+    const Client = methods(fileFor, 'DBClient', ['exchangeEdges'], {
+      Long: { fromString: BigInt },
+      ThreadID: { fromBytes: () => id('t') },
+      net_pb: { pb: { ExchangeEdgesRequest: class {} } },
+      DBGrpcClient: class {
+        async exchangeEdges() { return { edges: [{ threadID: [1], headsEdge: remote }] }; }
+      },
+    });
+    const client = new Client();
+    client.client = { p2pNode: {} };
+    client.localEdges = async () => ({ addrEdge: 0n, headsEdge: local });
+    const calls = [];
+    client.scheduleUpdateRecords = async () => calls.push('pull');
+    client.pushLogsHeadToPeer = async () => calls.push('push');
+    for (remote of [local, local + 1n, 0n]) {
+      await client.exchangeEdges([{ toBytes: () => [1] }]);
+    }
+    assert.deepEqual(calls, ['pull', 'push', 'push']);
+  });
+
+  test(`${variant} browser releases transport before history transfer and requires a second ACK`, async () => {
+    for (const mode of ['success', 'retry failed', 'fork']) {
+      let held = false;
+      const calls = [];
+      const record = { cid: () => id('child') };
+      const DBClient = methods(fileFor, 'DBClient', ['pushRecordToPeer'], {
+        BrowserType: { Record: 3 },
+        DBGrpcClient: class {
+          async pushRecordToPeer(_tid, _lid, rec, counter) {
+            assert.equal(held, true);
+            assert.equal(rec, record);
+            assert.equal(counter, 3);
+            calls.push('push');
+            if (mode === 'fork') throw new Error('fork');
+            if (calls.length === 1) throw new Error('record history transfer required');
+            if (mode === 'retry failed') throw new Error(mode);
+          }
+        },
+      });
+      const client = new DBClient();
+      client.client = { p2pNode: {} };
+      client.dc = {
+        async acquireBackgroundTransport() {
+          assert.equal(held, false);
+          held = true;
+          return () => { held = false; };
+        },
+        async createTransferStream(_node, _store, _addr, type, oid) {
+          assert.equal(held, false);
+          assert.equal(type, 3);
+          assert.equal(oid, 'child');
+          calls.push('transfer');
+        },
+      };
+      const result = client.pushRecordToPeer(id('t'), id('l'), record, 3);
+      if (mode === 'success') await result;
+      else await assert.rejects(result, new RegExp(mode));
+      assert.deepEqual(calls, mode === 'fork' ? ['push'] : ['push', 'transfer', 'push']);
+      assert.equal(held, false);
+    }
+  });
+
+  test(`${variant} push worker clears each new thread marker and stops when idle`, async () => {
+    const Network = methods(fileFor, 'Network', ['pushRecord', 'queuePush', 'insertPush', 'startPushWorker']);
+    const net = new Network();
+    net.pushQueue = new Map();
+    net.pushKeys = new Set();
+    const marked = [], sent = [];
+    net.logstore = { headBook: { async acknowledgePush() {} }, metadata: { async putString(tid) { marked.push(String(tid)); } } };
+    net._doPushRecord = async (tid, _lid, _rec, counter) => sent.push(String(tid) + counter);
+    for (const tid of ['a','b']) {
+      await net.pushRecord(id(tid), id('l'), { cid: () => id('first') }, 1);
+      await net.pushRecord(id(tid), id('l'), { cid: () => id('second') }, 2);
+    }
+    await tick();
+    assert.deepEqual(marked, ['a','b']);
+    assert.deepEqual(sent, ['a1','a2','b1','b2']);
+    assert.equal(net.pushWorkerStarted, false);
+  });
+
+  test(`${variant} recovered logs rotate and retries stay ahead of children`, async () => {
+    let now = 0;
+    const Network = methods(fileFor, 'Network', ['queuePush', 'insertPush', 'startPushWorker'], {
+      Date: { now: () => now }, setTimeout(fn, ms) { now += ms; queueMicrotask(fn); },
+    });
+    const n = new Network();
+    n.pushQueue = new Map();
+    n.pushKeys = new Set();
+    n.logstore = { headBook: { async acknowledgePush() {} }, metadata: { async putString() {} } };
+    const sent = [];
+    n._doPushRecord = async (_tid, lid, _r, counter) => {
+      sent.push(String(lid) + counter);
+      if (sent.length === 1) throw new Error('retry');
+    };
+    for (const lid of ['a', 'b']) {
+      for (const i of [3, 1, 2]) n.queuePush(id('t'), id(lid), id(lid + i), i, {});
+    }
+    n.startPushWorker();
+    await tick();
+    assert.deepEqual(sent, ['a1', 'b1', 'b2', 'b3', 'a1', 'a2', 'a3']);
+    assert.equal(now, 500);
+    assert.equal(n.pushKeys.size, 0);
+    assert.equal(n.pushQueue.size, 0);
+  });
+
   test(`${variant} concurrent appenders sharing a head publish a single chain`, async () => {
     const bothSigning = deferred();
     let signed = 0;
@@ -162,7 +279,8 @@ for (const [variant, fileFor] of variants) {
         keyBook: { async serviceKey() { return {}; }, async readKey() { return {}; } },
         headBook: {
           async heads() { return [head]; },
-          async setHead(_tid, _lid, next, expected) {
+          async setHead(_tid, _lid, next, expected, queuePush) {
+            assert.equal(queuePush, true);
             if (expected && (String(expected.id) !== String(head.id) || expected.counter !== head.counter)) {
               throw Object.assign(new Error('head changed'), { code: 'HEAD_CONFLICT' });
             }
@@ -294,9 +412,108 @@ for (const [variant, fileFor] of variants) {
     const validate = () => {};
     txn.txn = { async commit(check) {
       assert.equal(check.key.toString(), '/namespace/head');
+      assert.equal(check.additionalKeys[0].toString(), '/namespace/revision');
       assert.equal(check.validate, validate);
     } };
-    await txn.commit({ key: new Key('/head'), validate });
+    await txn.commit({ key: new Key('/head'), additionalKeys: [new Key('/revision')], validate });
+  });
+
+  test(`${variant} persistent push entries follow the local head transaction and exact ACK`, async () => {
+    const Adapter = methods(fileFor, 'IDBDatastoreAdapter', ['newTransactionExtended']);
+    const { adapter, data, failOperationAt } = memoryStore(Adapter);
+    const Book = methods(fileFor, 'DsHeadBook',
+      ['setHead', 'setHeads', 'invalidateEdge', 'pendingPushes', 'pendingHeads', 'pendingApplications', 'acknowledgeApplication', 'acknowledgePush', 'withTransaction', 'clearHeads'], {
+        dsThreadKey: (tid, base) => base.child(new Key(String(tid))),
+        dsLogKey: (tid, lid, base) => base.child(new Key(String(tid))).child(new Key(String(lid))),
+        hbBase: new Key('/heads'), hbEdge: new Key('/edge'), pushBase: new Key('/push'), applyBase: new Key('/apply'),
+        serializeHeadBookRecord: JSON.stringify, deserializeHeadBookRecord: JSON.parse,
+      });
+    const open = () => Object.assign(new Book(), { ds: adapter });
+    const book = open();
+    const first = { id: 'first', counter: 1 }, second = { id: 'second', counter: 2 };
+    const append = () => book.setHead('t', 'writer', first, { counter: 0 }, true, true);
+    failOperationAt('/push/t/writer/first');
+    await assert.rejects(append(), /uncloneable/);
+    assert.equal(data.has('/heads/t/writer'), false);
+    failOperationAt('/apply/t/writer/first');
+    await assert.rejects(append(), /uncloneable/);
+    assert.equal(data.has('/heads/t/writer'), false);
+    assert.equal(data.has('/push/t/writer/first'), false);
+    failOperationAt(undefined);
+    await append();
+    await assert.rejects(book.setHead('t', 'writer', { id: 'fork', counter: 1 }, { counter: 0 }, true), { code: 'HEAD_CONFLICT' });
+    await book.setHead('t', 'writer', second, first, true, true);
+    await book.setHead('t', 'remote', first, { counter: 0 });
+    await book.setHead('other', 'writer', first, { counter: 0 }, true);
+    const reopened = open();
+    const list = async tid => Array.from(await reopened.pendingPushes(tid), entry => entry.head.id);
+    assert.deepEqual(await list('t'), ['first', 'second']);
+    await reopened.acknowledgePush('t', 'writer', 'first');
+    await reopened.acknowledgePush('t', 'writer', 'first');
+    assert.deepEqual(await list('t'), ['second']);
+    const unapplied = async () => Array.from(await reopened.pendingApplications('t'), entry => entry.head.id);
+    assert.deepEqual(await unapplied(), ['first', 'second']);
+    await reopened.acknowledgeApplication('t', 'writer', 'second');
+    assert.deepEqual(await unapplied(), ['first']);
+    assert.deepEqual(await list('t'), ['second']);
+    await reopened.clearHeads('t', 'writer');
+    assert.deepEqual(await unapplied(), []);
+    assert.deepEqual(await list('t'), []);
+    assert.deepEqual(await list('other'), ['first']);
+  });
+
+  test(`${variant} reopening replays original CIDs once and retains unconfirmed pushes`, async () => {
+    const first = deferred(), working = deferred();
+    let now = 0, online = false;
+    const pending = new Map([['a', 1], ['b', 2]]);
+    const sent = [], loaded = [];
+    const Network = methods(fileFor, 'Network', ['restorePendingPushes', 'startPushWorker', 'queuePush', 'insertPush'], {
+      SymmetricKey: { fromSymKey: key => key },
+      async GetRecord(_dag, cid, _key, local) {
+        assert.equal(local, true);
+        loaded.push(String(cid));
+        return { cid: () => cid };
+      },
+      Date: { now: () => now }, setTimeout(fn, ms) { now += ms; queueMicrotask(fn); },
+    });
+    function reopen() {
+      const n = new Network();
+      n.server = {};
+      n.pushQueue = new Map();
+      n.pushKeys = new Set();
+      n.logstore = {
+        keyBook: { async serviceKey() { return {}; } }, metadata: { async putString() {} },
+        headBook: {
+          async pendingPushes() {
+            return Array.from(pending, ([cid, counter]) => ({ logId: 'log', head: { id: id(cid), counter } }));
+          },
+          async acknowledgePush(_tid, _lid, cid) { pending.delete(cid); },
+        },
+      };
+      n._doPushRecord = async (_tid, _lid, rec) => {
+        sent.push(String(rec.cid()));
+        if (!online) throw new Error('offline');
+        if (String(rec.cid()) === 'a') { working.resolve(); await first.promise; }
+      };
+      return n;
+    }
+    const resume = n => n.restorePendingPushes(id('t'), [{ id: id('log'), managed: true }]);
+    await resume(reopen());
+    await tick();
+    assert.equal(pending.size, 2);
+    assert.equal(sent.length, 12);
+    online = true;
+    const reconnected = reopen();
+    await resume(reconnected);
+    await working.promise;
+    await resume(reconnected);
+    assert.equal(pending.size, 2);
+    first.resolve();
+    await tick();
+    assert.deepEqual(sent.slice(12), ['a', 'b']);
+    assert.deepEqual(loaded, ['a', 'b', 'a', 'b']);
+    assert.equal(reconnected.pushKeys.size, 0);
+    assert.equal(pending.size, 0);
   });
 
   test(`${variant} a failed local DB probe never starts a snapshot restore`, async () => {
@@ -349,7 +566,7 @@ for (const [variant, fileFor] of variants) {
       deleteThread: async () => { deletes++; } };
     manager.dbs = new Map();
     manager.deleteDB = manager.deleteThreadNamespace = async () => { deletes++; };
-    manager.wrapDB = async () => [{}, { collections: [{ name: 'existing' }, { name: 'missing' }] }, null];
+    manager.wrapDB = async () => [{ async has() { return false; } }, { collections: [{ name: 'existing' }, { name: 'missing' }] }, null];
     manager.importDBStateFromReader = async () => { if (++imports === 1) throw new Error('interrupted snapshot'); };
     const preload = () => manager.preloadDBFromReader({}, {}, addr, key, { logKey: writer });
     await assert.rejects(preload(), /interrupted snapshot/);
@@ -466,8 +683,17 @@ for (const [variant, fileFor] of variants) {
     const manager = new Manager();
     manager.dbs = new Map();
     manager.attachSnapshotThread = async () => { attached = true; return false; };
-    manager.wrapDB = async () => [{}, {}, null];
-    manager.importDBStateFromReader = async () => { calls.push('import'); throw new Error('stream failed'); };
+    const markers = new Map();
+    manager.wrapDB = async () => [{
+      async has(key) { return markers.has(String(key)); },
+      async put(key, value) { markers.set(String(key), value); },
+      async delete(key) { markers.delete(String(key)); },
+    }, {}, null];
+    manager.importDBStateFromReader = async () => {
+      assert.equal(manager.dbs.size, 0);
+      calls.push('import');
+      throw new Error('stream failed');
+    };
     manager.network = { preLoadLogs: async () => calls.push('heads') };
     manager.deleteDB = async () => calls.push('delete');
     const key = { defined: () => true, canRead: () => true, read: () => ({}) };
@@ -475,6 +701,12 @@ for (const [variant, fileFor] of variants) {
     assert.equal(attached, true);
     assert.equal(manager.dbs.size, 0);
     assert.deepEqual(calls, ['import', 'close']);
+    assert.ok(markers.has('/snapshot-import-v1'));
+    manager.attachSnapshotThread = async () => true;
+    manager.importDBStateFromReader = async () => false;
+    await manager.preloadDBFromReader({}, {}, { id: id('thread') }, key);
+    assert.equal(markers.size, 0);
+    assert.equal(manager.dbs.size, 1);
   });
 
   test(`${variant} snapshot revisions import after documents and preserve newer local rows`, async () => {
@@ -550,7 +782,7 @@ for (const [variant, fileFor] of variants) {
     const logs = [{ id: id('log'), addrs: [] }];
     await assert.rejects(net.createExternalLogsIfNotExistForPreload(id('thread'), logs), /quota exceeded/);
     registrationError = Object.assign(new Error('changed'), { code: 'HEAD_CONFLICT' });
-    await net.createExternalLogsIfNotExistForPreload(id('thread'), logs);
+    assert.equal(await net.createExternalLogsIfNotExistForPreload(id('thread'), logs), false);
     assert.equal(addresses, 1);
     assert.equal(releases, 2);
   });
@@ -599,10 +831,13 @@ for (const [variant, fileFor] of variants) {
         yield new Key('/manager/thread-a/db/name');
         yield new Key('/manager/thread-a/db/schemas/apps');
         yield new Key('/manager/thread-b/db/name');
+        yield new Key('/manager/incomplete/db/name');
       },
       query() { throw new Error('Database preload must only query keys'); },
     };
-    manager.wrapDB = async () => [{}, {}, null];
+    manager.wrapDB = async (_, tid) => [{
+      async has(key) { return String(tid) === 'incomplete' && String(key) === '/snapshot-import-v1'; },
+    }, {}, null];
     await manager.loadDbs();
     assert.equal(loads, 2);
     assert.equal(manager.dbs.size, 2);
@@ -1049,7 +1284,9 @@ for (const [variant, fileFor] of variants) {
     });
     const net = new Network();
     const previous = id('previous');
+    net.logVerificationKey = async () => 'key';
     const record = { cid: () => id('next'), prevID: () => previous,
+      async verify(key) { assert.equal(key, 'key'); },
       async getBlock() { return new ThreadEvent(); } };
     net.currentHead = async () => ({ id: previous, counter: 6 });
     net.isKnown = async () => true;
@@ -1059,6 +1296,45 @@ for (const [variant, fileFor] of variants) {
     net.currentHead = async () => ({ id: id('next'), counter: 7 });
     const [acknowledged] = await net.loadRecords(id('thread'), id('log'), [record], undefined);
     assert.equal(acknowledged.length, 0);
+  });
+
+  test(`${variant} pulled records and fetched parents must verify against the log key before storage`, async () => {
+    class ThreadEvent {
+      async getHeader() { return {}; }
+      async getBody() { return {}; }
+    }
+    const peerIdFromPublicKey = key => id(key.name);
+    const Network = methods(fileFor, 'Network', ['loadRecords', 'logVerificationKey'], {
+      Event: ThreadEvent, Event$1: ThreadEvent, peerIdFromPublicKey, peerId: { peerIdFromPublicKey },
+    });
+    const net = new Network();
+    const log = id('log');
+    const key = { name: 'log' };
+    net.logstore = { keyBook: { async pubKey() { return key; } } };
+    net.currentHead = async () => ({ id: id('base'), counter: 5 });
+    let invalid = 'parent';
+    const checked = [];
+    const record = (name, prev) => ({
+      cid: () => id(name), prevID: () => id(prev), async getBlock() { return new ThreadEvent(); },
+      async verify(actual) {
+        assert.equal(actual, key);
+        checked.push(name);
+        if (invalid === name) return new Error('invalid signature ' + name);
+      },
+    });
+    net.getRecord = async () => record('parent', 'base');
+    let stored = 0;
+    net.addMany = async () => { stored++; };
+    const load = () => net.loadRecords(id('thread'), log, [record('child', 'parent')], 7);
+    await assert.rejects(load(), /invalid signature parent/);
+    assert.equal(stored, 0);
+    invalid = 'child';
+    await assert.rejects(load(), /invalid signature child/);
+    assert.equal(stored, 1);
+    assert.deepEqual(checked, ['parent', 'parent', 'child']);
+    key.name = 'another-log';
+    await assert.rejects(load(), /mismatched database log public key/);
+    assert.equal(stored, 1);
   });
 
   test(`${variant} duplicate CIDs cannot advance counters and unrelated chains are rejected`, async () => {
@@ -1142,11 +1418,22 @@ for (const [variant, fileFor] of variants) {
     const client = { async getLogs() { return [{ id: id('log'), head: { id: id('remote'), counter: 20 } }]; } };
     net.getRecord = async () => ({});
     net.putRecords = async () => { throw new Error('Database record chain does not extend the acknowledged head'); };
-    net.readRemoteBranch = async () => [{ value: () => ({ prevID: () => undefined, async getBlock() { return new ThreadEvent(); }, pubKey() {} }) }];
+    net.logVerificationKey = async () => 'key';
+    let badSignature = true;
+    net.readRemoteBranch = async () => [{ value: () => ({
+      prevID: () => undefined, async getBlock() { return new ThreadEvent(); }, pubKey() {},
+      async verify(key) {
+        assert.equal(key, 'key');
+        if (badSignature) return new Error('bad branch signature');
+      },
+    }) }];
     let fail = true;
     let applied = 0;
     net.getConnector = () => [{ threadKey: { read: () => ({}) }, async validateNetRecordBody() {},
       async handleNetRecords() { if (fail) return new Error('write failed'); applied++; } }, true];
+    await assert.rejects(net.syncThreadHeadsFromPeer(id('thread'), null, client), /bad branch signature/);
+    assert.equal(metadata.size, 0);
+    badSignature = false;
     await assert.rejects(net.syncThreadHeadsFromPeer(id('thread'), null, client), /write failed/);
     assert.equal(metadata.size, 0);
     fail = false;
@@ -1382,4 +1669,276 @@ test('snapshot export includes revisions and excludes indexes, then imports with
     'v1:' + bytesToHex(sha256(file))), true);
   rows.delete('/_index/apps');
   assert.deepEqual(data, rows);
+});
+
+test('new device can read a verified snapshot while the incremental refresh is pending', async () => {
+  const fileFor = variants[0][1];
+  const DC = methods(fileFor, 'DC', ['initUserDB'], { isExpectedThreadDBAbsence: () => true });
+  const dc = new DC();
+  dc.assertInitialized = () => {};
+  dc.isIOSBrowser = () => true;
+  const gate = deferred();
+  let maintenance, opened = false, pulls = 0;
+  dc.runPostLoginMaintenance = (_tid, task) => { maintenance = task; };
+  dc.autoExpandDBSpace = async () => {};
+  dc.auth = {
+    refreshUserInfo: async () => [{ dbConfig: true }, null],
+    decrypt: async () => [new TextEncoder().encode('thread|read|service|fid|1000|v1:hash'), null],
+  };
+  dc.db = {
+    async getDBInfo() { return opened ? [{ id: 'thread' }, null] : [null, new Error('absent')]; },
+    async syncDbFromDC(tid, name, addr, rk, sk, block, collections, file, multi, digest, ready) {
+      assert.equal(block, true);
+      assert.equal(digest, 'v1:hash');
+      opened = true;
+      ready();
+      return null;
+    },
+    async refreshDBFromDC(tid, multi) {
+      assert.equal(tid, 'thread');
+      assert.equal(multi, false);
+      pulls++;
+      return gate.promise;
+    },
+  };
+  const result = await dc.initUserDB([]);
+  assert.equal(result[1], null);
+  assert.equal(result[0].id, 'thread');
+  assert.equal(pulls, 1);
+  gate.resolve(null);
+  await maintenance(true);
+  assert.equal(pulls, 1, 'maintenance did not rescan a successful early refresh');
+});
+
+test('only fresh verified login snapshots can bypass the blocking network pull', async () => {
+  const Manager = methods(variants[0][1], 'DBManager', ['newDBFromAddr'], {
+    createContext() {}, PullTimeout: 1, pullThreadBackgroundTimeout: 1,
+    FileManager: class { async createSeekableFileStream() { return { createReadableStream() {}, getSize() { return 123; } }; } },
+  });
+  for (const [verified, login] of [[true, true], [false, true], [true, false]]) {
+    const manager = new Manager();
+    manager.dc = { dcNodeClient: {} };
+    manager.dbs = new Map();
+    const db = {};
+    manager.preloadDBFromReader = async () => { manager.dbs.set('thread', db); return verified; };
+    let ready = false;
+    manager.network = { async pullThread() { throw new Error('slow peer failed'); } };
+    const open = manager.newDBFromAddr({ id: id('thread') }, { defined: () => false },
+      { fid: 'snapshot', block: true }, login ? () => { ready = true; } : undefined);
+    if (verified && login) assert.equal(await open, db);
+    else await assert.rejects(open, /slow peer failed/);
+    assert.equal(ready, verified && login);
+  }
+});
+
+test('empty and snapshot pulls commit forward pages before checking the final remote head', async () => {
+  const Network = methods(variants[0][1], 'Network', ['pullThreadDeal'], {
+    netPullingLimit: 500, IOS_RECORD_PULL_LIMIT: 100,
+  });
+  for (const start of [0, 1000000]) {
+    const net = new Network(), peer = id('peer'), events = [];
+    let cursor = start;
+    net.getRecordSyncMutex = mutex;
+    net.getPeers = async () => [peer];
+    net.threadOffsets = async (_tid, initial) => {
+      if (initial) initial.empty = start === 0;
+      return [{ log: { id: cursor ? id(String(cursor)) : undefined, counter: cursor } }, [peer]];
+    };
+    net.historyComplete = async () => !!start;
+    net.getConnector = () => [null, false];
+    net.recentFullRecordPulls = new Map();
+    net.logstore = { metadata: { async getBool() { return false; }, async putBool() { events.push('mark'); } } };
+    net.getRecords = async (_peers, _tid, offsets, limit) => {
+      assert.equal(limit, 100);
+      assert.equal(offsets.log.counter, cursor);
+      events.push('page');
+      return cursor < start + 2 ? { log: { records: [{}] } } : {};
+    };
+    net._processPulledRecords = async () => { cursor++; events.push('commit'); };
+    net.syncThreadHeadsFromPeer = async () => { events.push('check'); };
+    await net.pullThreadDeal(id('thread'));
+    assert.deepEqual(events, ['page', 'commit', 'page', 'commit', 'page', 'check', 'mark']);
+  }
+});
+
+test('snapshot batches guard every revision, preserve concurrent deletes and retry other indexes', async () => {
+  const fileFor = variants[0][1];
+  const Adapter = methods(fileFor, 'IDBDatastoreAdapter', ['newTransactionExtended']);
+  const Manager = methods(fileFor, 'DBManager', ['importDBStateFromReader'], { multibaseDecode: json });
+  const manager = new Manager();
+  const { data, adapter } = memoryStore(Adapter);
+  const doc = '/db/collection/apps/', rev = '/db/event-revisions/apps/';
+  let commits = 0;
+  const transaction = adapter.store.db.transaction;
+  adapter.store.db.transaction = () => { commits++; return transaction(); };
+  let changed = false;
+  manager.dbs = new Map([['thread', { datastore: adapter, defaultIndexFunc: () => async (_, key, txn) => {
+    await txn.put(new Key('/index/' + key.name()), json(key.name()));
+    if (key.name() === '40' && !changed) {
+      changed = true;
+      data.set(rev + '39', json('deleted'));
+    }
+  } }]]);
+  const lines = [];
+  for (let i = 0; i < 65; i++) lines.push(rev + i + '|old', doc + i + '|document');
+  await manager.importDBStateFromReader(id('thread'), { readLine: async () => lines.shift() ?? null });
+  assert.equal(readJSON(data.get(rev + '39')), 'deleted');
+  assert.equal(data.has(doc + '39'), false);
+  assert.equal(data.has('/index/39'), false);
+  for (let i = 0; i < 65; i++) {
+    if (i === 39) continue;
+    assert.equal(readJSON(data.get(doc + i)), 'document');
+    assert.equal(readJSON(data.get(rev + i)), 'old');
+    assert.equal(readJSON(data.get('/index/' + i)), String(i));
+  }
+  assert.ok(commits < 40, 'only the affected batch retried one row at a time');
+});
+
+test('a snapshot upload is confirmed only after reading back this exact account configuration', async () => {
+  const DC = methods(variants[0][1], 'DC', ['setUserDefaultDB', 'checkSetUserDefaultDB'], {
+    setTimeout(fn, ms) {
+      if (ms === 1000) return queueMicrotask(fn);
+      return setTimeout(fn, ms);
+    },
+  });
+  const dc = new DC();
+  const uploaded = Uint8Array.of(1, 2, 3);
+  const previous = Uint8Array.of(1, 2, 4);
+  let reads = 0;
+  dc.auth = {
+    async submitUserDefaultDB() { throw new Error('submission failed'); },
+    async refreshUserInfo() {
+      reads++;
+      return [{ dbConfig: 'present', dbConfigRaw: reads < 3 ? previous : uploaded.slice() }, null];
+    },
+  };
+  const publish = () => dc.setUserDefaultDB(dc, 'thread', 'read', 'service', 'fid|1000|v1:hash');
+  assert.equal(await publish(), false);
+  assert.equal(reads, 0);
+  dc.auth.submitUserDefaultDB = async () => uploaded;
+  assert.equal(await publish(), true);
+  assert.equal(reads, 3);
+  dc.auth.refreshUserInfo = async () => [{ dbConfig: 'present', dbConfigRaw: previous }, null];
+  assert.equal(await publish(), false);
+});
+
+test('a stalled snapshot confirmation stops polling without overlapping chain reads', async () => {
+  const DC = methods(variants[0][1], 'DC', ['checkSetUserDefaultDB'], {
+    setTimeout(fn, ms) { assert.equal(ms, 20000); queueMicrotask(fn); },
+  });
+  const dc = new DC();
+  let reads = 0;
+  dc.auth = { async refreshUserInfo() { reads++; return new Promise(() => {}); } };
+  assert.equal(await dc.checkSetUserDefaultDB(dc, Uint8Array.of(1)), false);
+  assert.equal(reads, 1);
+});
+
+test('snapshot files are checked before registering a thread or writing any documents', async () => {
+  const { sha256 } = await import('@noble/hashes/sha2.js');
+  const { bytesToHex } = await import('@noble/hashes/utils.js');
+  const Manager = methods(variants[0][1], 'DBManager', ['stageSnapshot', 'preloadDBFromReader'], {
+    Response, TransformStream, snapshotHash: sha256, bytesToHex,
+  });
+  const manager = new Manager();
+  manager.dbs = new Map();
+  let attached = 0;
+  manager.attachSnapshotThread = async () => { attached++; throw new Error('registered'); };
+  const bytes = new TextEncoder().encode('log\n' + '/db/collection/items/1|data\n'.repeat(65));
+  const digest = 'v1:' + bytesToHex(sha256(bytes));
+  const stream = data => new ReadableStream({ start(controller) {
+    controller.enqueue(data.slice(0, 2));
+    controller.enqueue(data.slice(2));
+    controller.close();
+  } });
+  const open = (source, snapshotDigest) => manager.preloadDBFromReader({},
+    source, { id: id('thread') }, { defined: () => false }, { snapshotDigest }, bytes.length);
+  await assert.rejects(open(stream(bytes.slice(0, -1)), undefined), /Incomplete snapshot/);
+  await assert.rejects(open(stream(bytes.slice(0, -1)), digest), /Incomplete snapshot/);
+  await assert.rejects(open(stream(bytes), 'v1:bad'), /Invalid snapshot digest/);
+  const tampered = bytes.slice();
+  tampered[15] ^= 1;
+  await assert.rejects(open(stream(tampered), digest), /digest mismatch/);
+  await assert.rejects(open(new ReadableStream({ start(c) { c.error(new Error('interrupted')); } }), digest), /interrupted/);
+  assert.equal(attached, 0);
+  await assert.rejects(open(stream(bytes), digest), /registered/);
+  assert.equal(attached, 1);
+});
+
+test('a failed local reducer blocks snapshot export until the signed record is applied on reopen', async () => {
+  const Network = methods(variants[0][1], 'Network', [
+    'createRecord', 'getPbLogs', 'restorePendingApplications',
+  ], { peerIdFromString: id, logToProto: async log => log });
+  const net = new Network();
+  const tid = id('thread'), lid = id('writer'), cid = id('record');
+  let pending, locked = false, invalid = true, applications = 0;
+  net.context = { publicKey: {} };
+  net.server = {};
+  net.getConnectorProtected = () => [null, true];
+  net.getOrCreateLog = async () => ({ id: lid });
+  net.currentHead = async () => ({ counter: 0 });
+  net.newRecord = async () => ({ cid: () => cid });
+  net.withThreadWriteLock = async (_, run) => {
+    locked = true;
+    try { return await run(); } finally { locked = false; }
+  };
+  net.logstore = {
+    getThread: async () => ({ logs: [{ id: lid }] }),
+    headBook: {
+      async setHead(_tid, _lid, head, _previous, queuePush, queueApply) {
+        assert.equal(queuePush, true);
+        assert.equal(queueApply, true);
+        pending = { logId: 'writer', head };
+      },
+      async pendingApplications() { return pending ? [pending] : []; },
+      async acknowledgeApplication(_tid, _lid, record) {
+        assert.equal(record, 'record');
+        pending = undefined;
+      },
+    },
+  };
+  net.pushRecord = async () => {};
+  await assert.rejects(net.createRecord(tid, {}, { apply: async () => {
+    assert.equal(locked, false);
+    await assert.rejects(net.getPbLogs(tid, true), /deferred/);
+    throw new Error('reducer failed');
+  } }), /reducer failed/);
+  assert.equal((await net.getPbLogs(tid))[0].length, 1);
+  const connector = { async handleNetRecord(record) {
+    assert.equal(record.value().cid(), cid);
+    applications++;
+  } };
+  net.getConnector = () => [connector, true];
+  net.getRecord = async () => ({ cid: () => cid, async getBlock() {}, async verify() {
+    if (invalid) return new Error('bad signature');
+  } });
+  net.logVerificationKey = async () => ({});
+  await assert.rejects(net.restorePendingApplications(tid, connector), /bad signature/);
+  assert.equal(applications, 0);
+  await assert.rejects(net.getPbLogs(tid, true), /deferred/);
+  invalid = false;
+  await net.restorePendingApplications(tid, connector);
+  await net.restorePendingApplications(tid, connector);
+  assert.equal(applications, 1);
+  assert.equal((await net.getPbLogs(tid, true))[0].length, 1);
+});
+
+test('reimporting the same verified snapshot repairs missing revisions only for unchanged documents', async () => {
+  const fileFor = variants[0][1];
+  const Adapter = methods(fileFor, 'IDBDatastoreAdapter', ['newTransactionExtended']);
+  const { adapter, data } = memoryStore(Adapter);
+  const Manager = methods(fileFor, 'DBManager', ['importDBStateFromReader'], { multibaseDecode: json });
+  const manager = new Manager();
+  const doc = '/db/collection/apps/', rev = '/db/event-revisions/apps/';
+  data.set(doc + 'same', json('previous'));
+  data.set(doc + 'edited', json('local'));
+  data.set(rev + 'deleted', json('later'));
+  const lines = ['same', 'edited', 'deleted'].flatMap(k => [doc + k + '|previous', rev + k + '|snapshot']);
+  const db = { datastore: adapter, defaultIndexFunc: () => async () => assert.fail('must not rebuild existing rows') };
+  await manager.importDBStateFromReader(id('thread'), { readLine: async () => lines.shift() ?? null },
+    undefined, undefined, undefined, db, true);
+  assert.equal(readJSON(data.get(rev + 'same')), 'snapshot');
+  assert.equal(readJSON(data.get(doc + 'edited')), 'local');
+  assert.equal(data.has(rev + 'edited'), false);
+  assert.equal(data.has(doc + 'deleted'), false);
+  assert.equal(readJSON(data.get(rev + 'deleted')), 'later');
 });

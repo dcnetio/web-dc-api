@@ -452,3 +452,89 @@ test('rejects duplicate or unrelated folder paths instead of silently losing fil
     assert.match(error.message, /folder path/);
   }
 });
+
+function uploadFixture(call) {
+  const types = load('common/types/types.ts');
+  const utils = {
+    getPeerIdString: () => 'peer',
+    uint32ToLittleEndianBytes: () => new Uint8Array(4),
+    uint64ToLittleEndianBytes: () => new Uint8Array(8),
+  };
+  class Request {
+    static encode() { return { finish: () => new Uint8Array() }; }
+  }
+  const pb = {
+    StroeFileRequest: Request,
+    StroeFileReply: { decode: status => ({ status, receivesize: 0 }) },
+  };
+  const client = load('implements/file/client.ts', {
+    '../../common/types/types': types,
+    '../../util/utils': utils,
+    '../../proto/dcnet_proto': { dcnet: { pb } },
+    'grpc-libp2p-client': { Libp2pGrpcClient: class { Call = call; } },
+  });
+  const { FileManager } = load('implements/file/manager.ts', {
+    './client': client,
+    '../../common/types/types': types,
+    '../../common/abort': load('common/abort.ts'),
+    '../../common/dcutil': { BrowserType: { File: 1 } },
+    '../../util/utils': utils,
+    '@helia/unixfs': { unixfs: () => ({ stat: async () => ({ dagSize: 32 }) }) },
+  });
+  const manager = new FileManager(
+    { _getNodeAddr: async () => 'addr', createTransferStream: async () => {} },
+    { client: { p2pNode: {} }, nodeAddr: 'addr' },
+    { getBlockHeight: async () => 12 }, {},
+    { getPubkeyRaw: () => new Uint8Array(32), sign: async () => new Uint8Array(64) },
+  );
+  manager.isAccessPeerIdBinded = async () => true;
+  manager._uploadLargeFileAdvanced = async () => 'cid';
+  return manager;
+}
+
+for (const code of [4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 99]) {
+  test(`StoreFile status ${code} never counts as upload progress`, async () => {
+    const manager = uploadFixture(async (_, __, ___, ____, data) => {
+      data(3);
+      data(code);
+      data(5);
+    });
+    const events = [];
+    const [cid, error] = await manager.addFile({ size: 1 }, '', (...args) => events.push(args));
+    assert.equal(cid, null);
+    assert.ok(error instanceof Error);
+    assert.equal(events.length, 2);
+    assert.ok(events[1][0] >= 3);
+    assert.equal(events[1][2], error);
+    if (code === 16) assert.match(error.message, /空间预占/);
+  });
+}
+
+test('a quota rejection after addFile returned the CID still reaches the caller', async () => {
+  let deliver, end;
+  const manager = uploadFixture((_, __, ___, ____, data) => {
+    deliver = data;
+    data(3);
+    return new Promise(resolve => { end = resolve; });
+  });
+  const events = [];
+  assert.deepEqual(await manager.addFile({ size: 1 }, '', (...args) => events.push(args)), ['cid', null]);
+  deliver(16);
+  end();
+  assert.equal(events[1][0], 3);
+  assert.match(events[1][2].message, /空间预占/);
+});
+
+test('a stream ending without confirmation reports a failure', async () => {
+  const manager = uploadFixture(async () => {});
+  const [cid, error] = await manager.addFile({ size: 1 }, '', () => {});
+  assert.equal(cid, null);
+  assert.match(error.message, /未收到节点确认/);
+});
+
+test('an upload acknowledged before addFile returns succeeds', async () => {
+  const manager = uploadFixture(async (_, __, ___, ____, data) => { data(3); data(5); });
+  const events = [];
+  assert.deepEqual(await manager.addFile({ size: 1 }, '', s => events.push(s)), ['cid', null]);
+  assert.deepEqual(events, [2, 0]);
+});

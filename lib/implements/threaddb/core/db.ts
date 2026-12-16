@@ -191,6 +191,8 @@ export interface QueryResult {
 
 export interface TransactionCommitCheck {
     key: Key;
+    /** Apply the same predicate to every key before writing this batch. */
+    additionalKeys?: Key[];
     validate(stored?: Uint8Array): void;
 }
 

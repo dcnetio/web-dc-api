@@ -2,7 +2,7 @@ import {  IThreadLogInfo } from '../core/core';
 import { IRecord } from '../core/record';
 import { IThreadEvent as NetEvent, EventHeader as NetEventHeader } from '../core/event';
 import { Ed25519PrivKey  as PrivKey,Ed25519PubKey as PubKey} from "../../../common/dc-key/ed25519";
-import type { PublicKey  } from '@libp2p/interface-keys' 
+import type { PublicKey } from '@libp2p/interface';
 import { SymmetricKey } from '../common/key';
 import { CID, Link } from 'multiformats/cid';
 import * as dagCBOR from '@ipld/dag-cbor';
@@ -124,16 +124,13 @@ export async function GetRecord(
   dag: DAGCBOR,
   id: CID,
   key: SymmetricKey,
-  local: boolean = false,
+  _local: boolean = false,
   signal?: AbortSignal
 ): Promise<IRecord> {
   const blockData = await dag.get<Uint8Array>(id, { signal });
   const decrypt = await key.decrypt(blockData);
   const decoded =  dagCBOR.decode<RecordObj>(decrypt);
-  if (!local) {
-    decoded.block = id; //使用加密后且cborencode后数据的cid
-  }
- // const dblock = await dag.get<Uint8Array>(decoded.block);
+  // block is the linked event CID. The encrypted record has its own CID.
   const wrapedRnode = await wrapObject(blockData);
   const record = new Record(wrapedRnode, decoded, undefined, key);
   return record
@@ -155,7 +152,6 @@ export async function RecordFromNode(
   const node = await decodeBlock(block, key);
   // 解析记录对象
   const obj = dagCBOR.decode<RecordObj>(node.rawData());
-  obj.block = coded.cid(); //使用加密后且cborencode后数据的cid
  // const wrapedRnode = await  wrapObject(block);
   // 返回Record实例
   return new Record(
@@ -261,22 +257,9 @@ export async function RecordToProto(
   rec: IRecord
 ): Promise<net_pb.pb.Log.Record> {
 
- let block = await rec.getBlock( bstore);
-  const r = rec as Record;
-     const key = r.key ? r.key() : undefined;
-     if (key) {
-        const encrypted = dagCBOR.decode<Uint8Array>(rec.data());
-        const decrypted = await key.decrypt(encrypted);
-        const obj = dagCBOR.decode<RecordObj>(decrypted);
-        // Consuming AsyncIterable from bstore.get
-        const chunks = [];
-        // @ts-ignore - bstore.get return type mismatch in newer Helia versions
-        for await (const chunk of bstore.get(obj.block)) {
-          chunks.push(chunk);
-        }
-        const eventData = concat(chunks);
-        block = await cbornode.decode(eventData);
-     }
+  // getBlock resolves the event CID for recovered records. Fresh records
+  // already hold the event, including its encrypted header and body.
+  const block = await rec.getBlock(bstore);
 
   let event: NetEvent;
   if (block instanceof Event) {
@@ -285,8 +268,12 @@ export async function RecordToProto(
     const eventObj = dagCBOR.decode<EventObj>(block.data());
     event = new Event(block as Node, eventObj);
   }
-  const header = await event.getHeader( bstore);
-  const body = await event.getBody(bstore); 
+  const header = await event.getHeader(bstore);
+  const body = await event.getBody(bstore);
+  if (!rec.blockID().equals(event.cid()) || !event.headerCID().equals(header.cid()) ||
+      !event.bodyCID().equals(body.cid())) {
+    throw new Error("Push event block CID mismatch");
+  }
   const record = new net_pb.pb.Log.Record();
   record.recordNode = rec.data();
   record.eventNode = event.data();
@@ -305,19 +292,19 @@ export async function RecordFromProto(
   if (!key) {
     throw new Error("解密密钥是必需的");
   }
- const encryptRec = dagCBOR.decode<Uint8Array>(rec.recordNode);
- const recData = await key.decrypt(encryptRec);
- const recObj = dagCBOR.decode<RecordObj>(recData);
- const rnode = await cbornode.decode(rec.recordNode)
- recObj.block = rnode.cid(); //使用加密后且cborencode后数据的cid
-
-  // 解析记录对象
+  const encryptRec = dagCBOR.decode<Uint8Array>(rec.recordNode);
+  const recData = await key.decrypt(encryptRec);
+  const recObj = dagCBOR.decode<RecordObj>(recData);
+  const rnode = await cbornode.decode(rec.recordNode);
   const eventNode = await cbornode.decode(rec.eventNode);
   const headerNode = await cbornode.decode(rec.headerNode);
-  const bodyNode =await cbornode.decode(rec.bodyNode);
-  // 解析事件对象
+  const bodyNode = await cbornode.decode(rec.bodyNode);
   const eobj = dagCBOR.decode<EventObj>(eventNode.rawData());
-  
+  if (!recObj.block.equals(eventNode.cid()) || !eobj.header.equals(headerNode.cid()) ||
+      !eobj.body.equals(bodyNode.cid())) {
+    throw new Error("Received record block CID mismatch");
+  }
+
   // 创建事件头和事件
   const eventHeader = new EventHeader(headerNode);
   const event = new Event(
@@ -375,18 +362,7 @@ export class Record implements IRecord {
       return this._block;
     }
     
-    let targetBlockCid = this._obj.block;
-    if (this._key && targetBlockCid.toString() === this._node.cid().toString()) {
-      try {
-        const encrypted = dagCBOR.decode<Uint8Array>(this._node.data());
-        const decrypted = await this._key.decrypt(encrypted);
-        const obj = dagCBOR.decode<RecordObj>(decrypted);
-        targetBlockCid = obj.block;
-      } catch (err) {
-        console.warn("Failed to decrypt true block CID, falling back:", err);
-      }
-    }
-
+    const targetBlockCid = this._obj.block;
     // Support newer Helia/blockstore which returns an AsyncIterable of chunks
     // for `get`. If `bstore.get` returns an async iterable, consume it;
     // otherwise treat it as a single Uint8Array.
@@ -406,7 +382,9 @@ export class Record implements IRecord {
       data = await maybe;
     }
 
-    this._block = await cbornode.decode(data);
+    const event = await cbornode.decode(data);
+    if (!targetBlockCid.equals(event.cid())) throw new Error("Record event CID mismatch");
+    this._block = await EventFromNode(event);
     return this._block;
   }
   

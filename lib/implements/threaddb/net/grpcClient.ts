@@ -552,12 +552,13 @@ export class DBGrpcClient {
     logstore: ILogstore,
   ): Promise<void> {
     try {
-      const timeout = setTimeout(() => {
-        throw new Error("Getting log information timed out");
-      }, 10000); // 10秒超时 (PushTimeout)
-      // 获取日志信息
-      const log = await logstore.getLog(tid, lid);
-      clearTimeout(timeout); // 清除超时
+      // Reject this attempt so the worker can retry, even if getLog stalls.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Getting log information timed out")), 10000);
+      });
+      const log = await Promise.race([logstore.getLog(tid, lid), timeout])
+        .finally(() => clearTimeout(timer));
       // 准备日志推送请求
       const logBody = new net_pb.pb.PushLogRequest.Body();
       logBody.threadID = ThreadIDConverter.toBytes(tid.toString());

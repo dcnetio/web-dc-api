@@ -314,7 +314,7 @@ export class FileManager {
   async addFile(
     file: File,
     enkey: string,
-    onUpdateTransmitSize: (status: UploadStatus, size: number) => void,
+    onUpdateTransmitSize: (status: UploadStatus, size: number, error?: Error) => void,
     vaccount?: string,
     signal?: AbortSignal,
   ): Promise<[string | null, Error | null]> {
@@ -412,62 +412,47 @@ export class FileManager {
         this.dcNodeClient,
         this.context,
       );
-      let resStatus = 0;
-      let resFlag = false;
-      let resError: Error | null = null;
-      // storeFile 是一条 server-streaming 的 gRPC 流，一直占着 libp2p 上的流槽位。
-      // 调用方（上层的响应超时）放弃时必须把这条流一起取消，否则超时的上传会把槽位
-      // 一直占到节点那边自己收尾——并发上传几次之后就没有可用流了。
-      // 监听器不在返回时摘掉：storeFile 的流在 addFile 返回之后还在继续推进度
-      // （上层正是靠它拿到 OK 才算上传完成），这之后才超时的调用同样要能收掉它。
+      // addFile can return the CID before StoreFile closes. Keep reporting
+      // terminal failures through the callback even after the first reply.
       const storeController = new AbortController();
-      signal?.addEventListener("abort", () => storeController.abort());
-      fileClient.storeFile(
-        dagFileSize,
-        blockHeight ? blockHeight : 0,
-        resCid,
-        peerId,
-        (status: number, size: number): void => {
-          resFlag = true;
-          resStatus = status;
-          onUpdateTransmitSize(status, size);
-        },
-        async (error: Error) => {
-          resFlag = true;
-          resError = error;
-        },
-        storeController.signal,
-      );
-      //等待storeRes 为true
-      while (!resFlag) {
-        if (signal?.aborted) {
-          // 监听器已经 abort 过 storeController，这里只负责把调用方放出去
-          return [null, Errors.ErrUploadAborted];
+      const stopStore = () => storeController.abort();
+      signal?.addEventListener("abort", stopStore, { once: true });
+      let firstReply!: () => void;
+      const started = new Promise<void>((resolve) => { firstReply = resolve; });
+      let terminal = false;
+      let failure: Error | undefined;
+      const report = (status: UploadStatus, size: number, error?: Error) => {
+        if (terminal) return;
+        terminal = status !== UploadStatus.UPLOADING;
+        failure = error;
+        firstReply();
+        try {
+          onUpdateTransmitSize(status, size, error);
+        } catch (cause) {
+          console.warn("Upload progress callback failed", cause);
         }
-        await sleep(100);
+      };
+      void fileClient.storeFile(
+        dagFileSize, blockHeight || 0, resCid, peerId, report, storeController.signal,
+      ).catch((cause) => {
+        const error = cause instanceof Error ? cause : new Error(String(cause));
+        report(UploadStatus.ERROR, 0, signal?.aborted ? Errors.ErrUploadAborted : error);
+      }).finally(() => signal?.removeEventListener("abort", stopStore));
+      await started;
+      if (failure) return [null, failure];
+      if (terminal) return [resCid, null];
+      throwIfAborted(signal);
+      try {
+        await this.createTransferStreamWithRetry(
+          nodeAddr, BrowserType.File, resCid, 1, signal,
+        );
+      } catch (error) {
+        stopStore();
+        if (failure) return [null, failure];
+        if (terminal) return [resCid, null];
+        throw error;
       }
-      if (resError) {
-        return [null, resError];
-      }
-      if (
-        resStatus === UploadStatus.ERROR ||
-        resStatus === UploadStatus.ABNORMAL ||
-        resStatus === UploadStatus.NOSPACE ||
-        resStatus === UploadStatus.FILECOUNTERROR ||
-        resStatus === UploadStatus.FILESIZEERROR ||
-        resStatus === UploadStatus.PULLERROR
-      ) {
-        //上传失败，不需要操作
-        return [null, Errors.ErrNoNeedUpload];
-      }
-      //创建文件主动上报流
-      await this.createTransferStreamWithRetry(
-        nodeAddr,
-        BrowserType.File,
-        resCid,
-        1,
-        signal,
-      );
+      if (failure) return [null, failure];
     } catch (error) {
       console.warn("=========stream close", error);
       throw error;
@@ -626,42 +611,31 @@ export class FileManager {
       );
 
       let resFlag = false;
-      let resStatus = 0;
-      let resError = null;
-      // Create channel for async communication
-      fileClient.storeFolder(
+      let terminal = false;
+      let resError: Error | null = null;
+      void fileClient.storeFolder(
         rootCID.toString(),
         fileOptions,
-        (status: UploadStatus, total: number, processed: number): void => {
+        (status, total, processed) => {
+          if (terminal) return;
+          terminal = status !== UploadStatus.UPLOADING;
           resFlag = true;
-          resStatus = status;
           updateTransmitCount(status, total, processed);
         },
-        async (error: Error) => {
+        (error, status = UploadStatus.ERROR) => {
+          if (terminal) return;
           resFlag = true;
           resError = error;
+          terminal = true;
+          updateTransmitCount(status, fileOptions.fileCount, 0);
         },
       );
-      while (!resFlag) {
-        await sleep(100);
-      }
-      if (resError) {
-        updateTransmitCount(UploadStatus.ERROR, 0, 0);
-        return [null, resError];
-      }
-      if (
-        resStatus === UploadStatus.ERROR ||
-        resStatus === UploadStatus.ABNORMAL ||
-        resStatus === UploadStatus.NOSPACE ||
-        resStatus === UploadStatus.FILECOUNTERROR ||
-        resStatus === UploadStatus.FILESIZEERROR ||
-        resStatus === UploadStatus.PULLERROR
-      ) {
-        //上传失败的时候，不需要操作
-        return [null, Errors.ErrNoNeedUpload];
-      }
+      while (!resFlag) await sleep(100);
+      if (resError) return [null, resError];
+      if (terminal) return [finalCid, null];
       //创建文件主动上报流
       await this.createTransferStreamWithRetry(nodeAddr, BrowserType.File, finalCid);
+      if (resError) return [null, resError];
       return [finalCid, null];
     } catch (error) {
       console.warn("Folder upload failed:", error);

@@ -24,7 +24,11 @@ class IDBDatastoreAdapter implements TxnDatastoreExtended {
       };
       if (!indexedStore.db) throw new Error('Datastore needs to be opened');
       options?.signal?.throwIfAborted();
-      const storedKeys = await indexedStore.db.getAllKeys(indexedStore.location);
+      // Restrict directory scans to the requested thread even in a large DB.
+      const range = query.prefix?.endsWith("/") && typeof IDBKeyRange !== "undefined"
+        ? IDBKeyRange.bound(query.prefix, query.prefix.slice(0, -1) + "0", false, true)
+        : undefined;
+      const storedKeys = await indexedStore.db.getAllKeys(indexedStore.location, range);
       let keys = storedKeys
         .filter((key) => query.prefix == null || key.toString().startsWith(query.prefix))
         .map((key) => new Key(key.toString()));
@@ -189,6 +193,22 @@ class IDBDatastoreAdapter implements TxnDatastoreExtended {
       if (readOnly) throw new Error('Transaction is read-only');
     };
     const queryEntries = async function* (query: Query): AsyncGenerator<Pair> {
+      // Scan a single directory in one IndexedDB snapshot. The default
+      // datastore query enumerates the entire app and fetches values one by
+      // one, which also races acknowledgements from another browser tab.
+      if (indexedStore.db && typeof IDBKeyRange !== "undefined" &&
+          !changes.size && query.prefix?.endsWith("/") && !query.filters?.length &&
+          !query.orders?.length && !query.offset && query.limit == null) {
+        const range = IDBKeyRange.bound(query.prefix, query.prefix.slice(0, -1) + "0", false, true);
+        const tx = indexedStore.db.transaction(indexedStore.location, "readonly");
+        const [keys, values] = await Promise.all([
+          tx.store.getAllKeys(range), tx.store.getAll(range), tx.done,
+        ]);
+        for (let i = 0; i < keys.length; i++) {
+          yield { key: new Key(keys[i].toString()), value: values[i] };
+        }
+        return;
+      }
       if (changes.size === 0) {
         yield* store.query(query);
         return;
@@ -257,8 +277,9 @@ class IDBDatastoreAdapter implements TxnDatastoreExtended {
           const completed = tx.done;
           try {
             if (check) {
-              const stored = await tx.store.get(check.key.toString());
-              check.validate(stored);
+              const keys = [check.key, ...(check.additionalKeys ?? [])];
+              const stored = await Promise.all(keys.map(key => tx.store.get(key.toString())));
+              for (const value of stored) check.validate(value);
             }
             const operations = Array.from(changes, async ([path, value]) =>
               value === null ? tx.store.delete(path) : tx.store.put(value, path));
