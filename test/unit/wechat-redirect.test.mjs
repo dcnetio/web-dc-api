@@ -128,7 +128,7 @@ test('authorization handoff rejects external, wrong-state and wrong-version call
     ['redirect_uri', 'https://wallet.example/old/login'],
     ['redirect_uri', 'https://wallet.example/old/redirect'],
     ['redirect_uri', 'https://wallet.example/v1/home'],
-    ['state', 'b'.repeat(64)], ['scope', 'snsapi_userinfo'],
+    ['state', 'b'.repeat(64)], ['scope', 'snsapi_login'], ['scope', 'snsapi_base,snsapi_userinfo'],
   ]) {
     const url = new URL(auth); url.searchParams.set(key, value);
     assert.throws(() => parseWechatRedirect(url.href, state, login), /Invalid/);
@@ -179,4 +179,33 @@ test('the new redirect stores only its original route, state and options and sti
   assert.equal(resumed.code, '');
   assert.equal(resumed.verifier, verifier);
   assert.equal(window.location.href, original);
+});
+
+test('user consent after a DApp silent exchange resumes with server state and original options', t => {
+  const h = browser(t);
+  const initialUrl = window.location.href;
+  const first = new WechatRedirect('app', wallet);
+  first.begin(auth, state, { needQuickPassword: false }, true);
+  h.navigate('https://dapp.example/app?dc_wechat_code=silent&dc_wechat_state=' + state);
+  const second = new WechatRedirect('app', wallet);
+  const pending = second.resume();
+  assert.equal(pending.dappInitiated, true);
+  const fresh = 'b'.repeat(64);
+  const consent = auth.replace(state, fresh).replace('snsapi_base', 'snsapi_userinfo');
+  assert.throws(() => parseWechatRedirect(consent + '&scope=snsapi_base', fresh, login), /Invalid/);
+  assert.throws(() => new WechatRedirect('other', wallet).begin(consent, fresh, {}), /补充授权/);
+  assert.throws(() => second.begin(consent.replace('wx-official', 'other'), fresh, {}), /补充授权/);
+  assert.throws(() => second.begin(consent.replace(fresh, state), state, {}), /补充授权/);
+  const bridge = second.begin(consent, fresh, pending.options);
+  assert.equal(new URLSearchParams(bridge.hash.slice(1)).get('authorizationUrl'), consent);
+  h.navigate('https://dapp.example/app?dc_wechat_code=confirmed&dc_wechat_state=' + fresh);
+  const third = new WechatRedirect('app', wallet);
+  const result = third.resume();
+  const another = 'c'.repeat(64);
+  assert.throws(() => third.begin(consent.replace(fresh, another), another, {}), /补充授权/);
+  assert.equal(result.dappInitiated, undefined);
+  assert.equal(result.state, fresh);
+  assert.equal(result.code, 'confirmed');
+  assert.equal(result.options.needQuickPassword, false);
+  assert.equal(window.location.href, initialUrl);
 });
