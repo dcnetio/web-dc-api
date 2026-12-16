@@ -533,3 +533,26 @@ test('default rememberLogin does not override a WeChat opt-out at departure', as
   await manager.confirmWalletLogin(result);
   assert.equal(result.loginRemembered, false);
 });
+
+test('only the current H5 callback can show the hidden wallet for interaction', async t => {
+  const previous = globalThis.document;
+  t.after(() => { globalThis.document = previous; });
+  const manager = new Manager({ appInfo: { appId: 'app' } });
+  const state = 'a'.repeat(64);
+  const src = manager.getWalletPageUrl({ needQuickPassword: false }, { state, code: 'once', dappInitiated: true });
+  assert.equal(manager.hideWalletOnLoad(src), true);
+  assert.equal(manager.hideWalletOnLoad(manager.getWalletPageUrl()), false);
+  const frame = { src, style: { display: 'none' }, contentWindow: {} };
+  globalThis.document = { getElementById: () => frame };
+  const data = { type: 'wechatInteractionRequired', appId: 'app', state };
+  const event = { origin: 'https://wallet.example', source: frame.contentWindow, data };
+  await manager.listenFromWallet(event);
+  manager.openConnectPromise = Promise.resolve();
+  await manager.listenFromWallet({ ...event, origin: 'https://other.example' });
+  await manager.listenFromWallet({ ...event, source: {} });
+  await manager.listenFromWallet({ ...event, data: { ...data, appId: 'other' } });
+  await manager.listenFromWallet({ ...event, data: { ...data, state: 'b'.repeat(64) } });
+  assert.equal(frame.style.display, 'none');
+  await manager.listenFromWallet(event);
+  assert.equal(frame.style.display, 'block');
+});

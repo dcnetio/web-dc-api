@@ -268,7 +268,7 @@ const [account, error] = await dc.auth.accountLoginWithWallet({
 
 此功能需要同步更新 dcapi 和 wallet-iframe。钱包 iframe 使用 IndexedDB 和不可导出的 AES-GCM 密钥，按来源和应用 ID 隔离保存。首次接入需重新登录一次。浏览器限制存储时，手动登录仍可完成。DApp 应在登录成功且 `account.loginRemembered === true` 时记录可恢复标记，关闭开关或退出时删除标记。
 
-在微信内置浏览器的顶层 H5 页面调用钱包登录时，默认先显示微信授权组件。选择其他登录方式时打开钱包 iframe，并进入手机号登录。点击微信授权时，SDK 生成并保存 state，在前端组装授权 URL，经钱包域名根路径的 `/redirect` 中转页进入微信。授权回跳后，SDK 校验 `dc_wechat_state`、恢复原地址（含 query 和 hash），再打开钱包 iframe 兑换授权码、登录或绑定手机号。微信回跳始终免快捷密码。
+微信浏览器和小程序 WebView 的顶层 H5 页面默认显示“微信授权登录 / 其他登录方式”弹框，无需额外开关。选择其他登录方式时打开钱包 iframe，并进入手机号登录。点击微信授权时，SDK 生成并保存 state，在前端组装授权 URL，经钱包域名根路径的 `/redirect` 中转页进入微信。授权回跳后，SDK 校验 `dc_wechat_state`、恢复原地址（含 query 和 hash），再由隐藏的钱包 iframe 兑换授权码。已绑定账号自动登录，首次使用该应用时自动注册。需要绑定手机号、恢复旧账号或处理错误时才显示表单。微信回跳始终免快捷密码。
 
 默认公众号 AppID 来自 `config.prod.json`。使用其他公众号时，在导入 SDK 前设置 `globalThis.walletWechatOfficialAppId`，并使其与登录服务的 `WECHAT_OFFICIAL_APP_ID` 一致。部署此入口需配套更新 dcapi、wallet-web 和 login-server。
 

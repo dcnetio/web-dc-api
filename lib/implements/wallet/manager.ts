@@ -5,7 +5,6 @@ import {
   walletOrigin,
   walletUrl,
   walletWindowName,
-  wechatH5InMiniProgram,
   wechatOfficialAppId,
 } from "../../common/define";
 import { DCContext } from "../../../lib/interfaces/DCContext";
@@ -83,14 +82,8 @@ export class WalletManager {
 
   private isWechatH5(): boolean {
     if (typeof window === "undefined" || window.top !== window || typeof navigator === "undefined") return false;
-    const ua = navigator.userAgent;
-    const wechat = window as Window & { __wxjs_environment?: string };
-    if (!/MicroMessenger/i.test(ua)) return false;
-    // 小程序 web-view 的 UA 同时含 MicroMessenger 与 miniProgram。默认仍按小程序处理
-    // （直接开钱包 iframe）；显式开启 wechatH5InMiniProgram 后与微信 H5 完全一致：
-    // showWechatLogin 弹窗 → beginFromDapp 生成 state → /redirect 中转 → 回跳开钱包 iframe。
-    const miniProgram = /miniProgram/i.test(ua) || wechat.__wxjs_environment === "miniprogram";
-    return miniProgram ? wechatH5InMiniProgram : true;
+    // 微信浏览器和小程序 WebView 共享登录方式选择弹框及公众号授权。
+    return /MicroMessenger/i.test(navigator.userAgent);
   }
 
   resolveLoginOptions(options: WalletLoginOptions = {}): WalletLoginOptions {
@@ -135,7 +128,10 @@ export class WalletManager {
       if (callback.ticket) pageUrl.searchParams.set("wechatHandoff", "1");
       else pageUrl.searchParams.set("code", callback.code);
       pageUrl.searchParams.set("state", callback.state);
-      if (callback.dappInitiated) pageUrl.searchParams.set("wechatBrowserState", "1");
+      if (callback.dappInitiated) {
+        pageUrl.searchParams.set("wechatBrowserState", "1");
+        if (isIframeOpen()) pageUrl.searchParams.set("wechatCallback", "1");
+      }
       pageUrl.searchParams.set("method", "wechat");
       pageUrl.searchParams.set("wechatReturning", "1");
     }
@@ -374,6 +370,11 @@ export class WalletManager {
   };
 
   // 打开钱包iframe窗口
+  private hideWalletOnLoad(url: string): boolean {
+    const query = new URL(url).searchParams;
+    return query.has("wechatHandoff") || query.get("wechatCallback") === "1";
+  }
+
   async openWalletIframe(pageUrl?: string): Promise<boolean> {
     const walletPageUrl = pageUrl || this.getWalletPageUrl();
     const walletIframe = document.getElementById(
@@ -413,7 +414,7 @@ export class WalletManager {
           this.reportWalletFailure("钱包页面加载超时，请检查网络后重试");
           settle(false);
         }, 15000);
-        walletIframe.style.display = new URL(walletPageUrl).searchParams.has("wechatHandoff") ? "none" : "block";
+        walletIframe.style.display = this.hideWalletOnLoad(walletPageUrl) ? "none" : "block";
         walletIframe.src = walletPageUrl;
       });
       return this.walletIframeLoadPromise;
@@ -480,7 +481,7 @@ export class WalletManager {
           isolation: isolate;
           transform: translateZ(0);
         `;
-      if (new URL(walletPageUrl).searchParams.has("wechatHandoff")) iframe.style.display = "none";
+      if (this.hideWalletOnLoad(walletPageUrl)) iframe.style.display = "none";
       iframe.allowFullscreen = true;
       document.body.appendChild(iframe);
     });
@@ -1088,6 +1089,16 @@ export class WalletManager {
         //非钱包插件
         return;
       }
+      if (message.type === "wechatInteractionRequired") {
+        const frame = document.getElementById(this.walletIframeId) as HTMLIFrameElement | null;
+        if (!frame || !this.openConnectPromise || event.origin !== walletOrigin ||
+            event.source !== frame.contentWindow || message.appId !== this.context.appInfo.appId) return;
+        const query = new URL(frame.src).searchParams;
+        if (query.get("wechatCallback") === "1" && query.get("state") === message.state) {
+          frame.style.display = "block";
+        }
+        return;
+      }
       if (message.type === "walletWechatDiagnostic" && message.event === "回调处理失败") {
         const iframe = document.getElementById(this.walletIframeId) as HTMLIFrameElement | null;
         if (event.origin === walletOrigin && iframe && event.source === iframe.contentWindow) {
@@ -1106,9 +1117,12 @@ export class WalletManager {
         let prepared = false;
         try {
           if (this.wechatRedirect.hasDeparted()) throw new Error("微信授权正在跳转，请稍候");
-          const bridge = this.wechatRedirect.begin(
-            message.data.authorizationUrl, message.data.authorizationId, this.openConnectOptions,
-          );
+          // 旧钱包传入已由服务端签发的 state，新钱包只请求 SDK 发起授权。
+          const bridge = message.data.browserState === true
+            ? this.wechatRedirect.beginFromDapp(wechatOfficialAppId, this.openConnectOptions)
+            : this.wechatRedirect.begin(
+                message.data.authorizationUrl, message.data.authorizationId, this.openConnectOptions,
+              );
           prepared = true;
           // The DApp navigates itself; a cross-origin iframe cannot reliably navigate top.
           console.info("[wechat] dapp.redirect_to_wallet", { origin: bridge.origin, path: bridge.pathname });
@@ -1129,6 +1143,13 @@ export class WalletManager {
         }
         const target = this.walletWindow || (document.getElementById(this.walletIframeId) as HTMLIFrameElement | null)?.contentWindow;
         if (!target || event.source !== target) return;
+        // 老版本钱包没有按需显示的能力，回退到原登录页。
+        if (!message.data?.wechatCallback && !this.walletWindow) {
+          const frame = document.getElementById(this.walletIframeId) as HTMLIFrameElement | null;
+          if (frame?.src && new URL(frame.src).searchParams.get("wechatCallback") === "1") {
+            frame.style.display = "block";
+          }
+        }
         if (this.walletChannelSetup) {
           await this.walletChannelSetup;
           return;
