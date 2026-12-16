@@ -3,9 +3,9 @@ export type AITaskStatusState = "pending" | "success" | "failed" | "unknown";
 export const getAITaskStatusState = (origin: any): AITaskStatusState => {
   if (!origin || typeof origin !== "object") return "unknown";
 
-  const statusFinishedRe = /(?:success|succeeded|finished|completed|done)/i;
-  const statusFailedRe = /(?:failed|failure|error|fail|canceled|cancelled|timeout|unknown)/i;
-  const statusPendingRe = /(?:pending|queued|processing|running|in_progress|submitted)/i;
+  const statusFinishedRe = /^(?:success|succeeded|finished|completed|done)$/i;
+  const statusFailedRe = /^(?:failed|failure|error|fail|canceled|cancelled|timeout|unknown|rejected|expired|denied|blocked|aborted|response\.failed)$/i;
+  const statusPendingRe = /^(?:waiting|created|pending|queued|processing|running|in_progress|submitted|accepted)$/i;
   const readStatus = (value: any): string => {
     if (!value || typeof value !== "object") return "";
     return String(
@@ -37,7 +37,7 @@ export function nodeResultState(envelope: any): "pending" | "success" | "failed"
     case "FAILED": return "failed";
     case "REVIEW": return "review";
     case "SUCCEEDED":
-      if (envelope.result && typeof envelope.result === "object" && !Array.isArray(envelope.result))
+      if (envelope.result && typeof envelope.result === "object" && !Array.isArray(envelope.result) && Object.keys(envelope.result).length > 0)
         return "success";
   }
   throw new Error("无效的节点任务结果");

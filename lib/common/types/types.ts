@@ -1054,10 +1054,12 @@ export interface AIProxyMediaInputPolicy {
   allowDataUris?: boolean;
 }
 
-export interface AIProxyMediaCallOptions {
+export type AIProxyMediaCallOptions = (
+  | { input: AIProxyMediaInput; existingTaskId?: string }
+  | { input?: AIProxyMediaInput; existingTaskId: string }
+) & {
   protocol: AIProxyMediaProtocol;
   requestAdapter: AIProxyMediaRequestAdapter;
-  input: AIProxyMediaInput;
   inputPolicy?: AIProxyMediaInputPolicy;
   parameters?: Record<string, unknown>;
   appId?: string;
@@ -1075,13 +1077,12 @@ export interface AIProxyMediaCallOptions {
   pollIntervalMs?: number;
   pollTimeoutMs?: number;
   taskIdField?: string;
-  existingTaskId?: string;
   expectedMediaType?: "image" | "video" | "audio" | "doc";
   buildPollReqBody?: (taskId: string) => string;
   buildPollPath?: (taskId: string) => string;
   onTaskSubmitted?: (taskId: string, initialResult: unknown) => void;
   onPollTick?: (pollResult: unknown) => void;
-}
+};
 
 export interface IAppInfo {
   appId: string;

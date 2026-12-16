@@ -576,7 +576,8 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
     taskIdField?: string,
     expectedMediaType?: 'image' | 'video' | 'audio' | 'doc'
   ): Promise<[ReturnType<typeof this.ExtractAIResourceResult> | null, Error | null]> {
-    return new Promise(async (resolve) => {
+    if (!serviceName?.trim()) return [null, new Error("查询任务需要明确的服务名称")];
+    return new Promise((resolve) => {
       let payloadText = "";
       
       const wrappedOnStreamResponse: OnStreamResponseType = (flag, content, err) => {
@@ -585,7 +586,7 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
         }
 
         if (flag === 2 || flag === 3 || flag === 4 || flag === 7 || flag === 88 || flag === 99) { 
-          if (err && (!payloadText || payloadText.trim() === '')) {
+          if (err) {
              resolve([null, new Error(err)]);
              return;
           }
@@ -594,13 +595,12 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
         }
       };
 
-      const [res, error] = await this.DoAIProxyCall(
+      this.DoAIProxyCall(
         context, reqBody, forceRefresh, wrappedOnStreamResponse,
         appId, themeAuthor, configTheme, serviceName, headers, path, model
-      );
-
-      // 如果代理调用本身瞬间异常
-      if (error) resolve([null, error]);
+      ).then(([, error]) => {
+        if (error) resolve([null, error]);
+      }).catch((error) => resolve([null, error instanceof Error ? error : new Error(String(error))]));
     });
   }
 
@@ -859,15 +859,46 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
       let payloadText = "";
       let isSubmitFired = false;
       let isResolved = false;
-      const safeResolve: typeof resolve = (v) => { if (!isResolved) { isResolved = true; resolve(v); } };
-      
-      const readNodeResult = options.pollServiceName === NODE_RESULT_SERVICE;
-      const startPolling = (taskId: string, initialResult?: any) => {
-          if (!options.pollServiceName) {
-            safeResolve([initialResult || null, new Error("若开启 isAsync 或使用了 existingTaskId，必须配置 pollServiceName")]);
+      let timer: ReturnType<typeof setInterval> | undefined;
+      const safeResolve: typeof resolve = (value) => {
+        if (isResolved) return;
+        isResolved = true;
+        if (timer !== undefined) clearInterval(timer);
+        resolve(value);
+      };
+      // Freeze routing before dispatch. A resumed node handle must never
+      // become a provider path, even if the selected model changed.
+      options = { ...options };
+      const existing = options.existingTaskId?.trim();
+      const pollService = existing?.startsWith("dcjob1.")
+        ? NODE_RESULT_SERVICE : options.pollServiceName?.trim();
+      const readNodeResult = pollService === NODE_RESULT_SERVICE;
+      if (context.signal?.aborted) {
+        safeResolve([null, new Error("任务已中止")]);
+        return;
+      }
+      if (options.existingTaskId != null && !existing) {
+        safeResolve([null, new Error("恢复任务需要有效的任务编号")]);
+        return;
+      }
+      const submit = (options.submitServiceName || this.aiCallConfig?.service)?.trim();
+      if (options.isAsync || existing) {
+        if (!pollService) {
+          safeResolve([null, new Error("请先配置异步任务查询服务 pollServiceName")]);
+          return;
+        }
+        if (pollService === submit && !options.buildPollPath && !options.pollPath?.trim()) {
+          safeResolve([null, new Error("不能直接复用生成接口，请指定独立查询服务或明确的查询路径")]);
+          return;
+        }
+      }
+
+      const startPolling = (taskId: string) => {
+          if (isResolved) return;
+          if (!readNodeResult && taskId.startsWith("dcjob1.")) {
+            safeResolve([null, new Error("节点任务编号只能用于节点结果查询")]);
             return;
           }
-
           let nodePath = "";
           if (readNodeResult) {
             try { nodePath = nodeResultPath(taskId); }
@@ -878,7 +909,8 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
           const startTime = Date.now();
           let isPollingNow = false;
 
-          const timer = setInterval(async () => {
+          timer = setInterval(async () => {
+             if (isResolved) return;
              // 1. 中止或超时拦截
              if (context.signal?.aborted) {
                  clearInterval(timer);
@@ -912,6 +944,11 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
                      activePollPath = base ? `${base.replace(/\/$/, '')}/${taskId}` : `/${taskId}`;
                 }
 
+                if (pollService === submit && (!activePollPath?.trim() ||
+                    activePollPath.trim() === options.submitPath?.trim())) {
+                  safeResolve([null, new Error("任务查询路径与提交路径不能相同")]);
+                  return;
+                }
                 // 调用封装好的单次轮询
                 const [pollResult, pollErr] = await this.PollAITaskResult(
                      context,
@@ -920,7 +957,7 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
                      options.appId,
                      options.themeAuthor,
                      options.configTheme,
-                     options.pollServiceName,
+                     pollService,
                      readNodeResult ? {} : options.pollHeaders,
                      activePollPath,
                      options.pollModel,
@@ -942,7 +979,8 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
                          return;
                        }
                        if (state === "pending") {
-                         options.onPollTick?.(envelope);
+                         try { options.onPollTick?.(envelope); }
+                         catch (e) { logger.warn("轮询回调异常", e); }
                          return;
                        }
                        clearInterval(timer);
@@ -963,7 +1001,8 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
                      }
                      // 触发每一次收到新信息的通知
                      if (options.onPollTick) {
-                         options.onPollTick(pollResult.origin_result);
+                         try { options.onPollTick(pollResult.origin_result); }
+                         catch (e) { logger.warn("轮询回调异常", e); }
                      }
 
                        const origin = pollResult.origin_result;
@@ -1029,7 +1068,7 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
                                          appId: options.appId,
                                          themeAuthor: options.themeAuthor,
                                          configTheme: options.configTheme,
-                                         serviceName: cd.serviceName || options.pollServiceName,
+                                         serviceName: cd.serviceName || pollService,
                                          headers: cd.headers || options.pollHeaders,
                                          model: cd.model || options.pollModel,
                                          path: downloadPath,
@@ -1076,7 +1115,7 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
                      }
                 }
              } catch (e) {
-                logger.error("轮询处理逻辑异常:", e);
+                safeResolve([null, e instanceof Error ? e : new Error(String(e))]);
              } finally {
                 isPollingNow = false;
              }
@@ -1084,9 +1123,9 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
       };
 
       // == 优先处理 existingTaskId 情况 ==
-      if (options.existingTaskId) {
+      if (existing) {
         // 如果存在 existingTaskId，直接复用轮询逻辑，跳过 DoAIProxyCall
-        startPolling(options.existingTaskId);
+        startPolling(existing);
         return;
       }
 
@@ -1099,7 +1138,7 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
         if (!isSubmitFired && (flag === 2 || flag === 3 || flag === 4 || flag === 7 || flag === 88 || flag === 99)) {
           isSubmitFired = true;
           
-          if (err && !payloadText) {
+          if (err) {
             safeResolve([null, new Error(err)]);
             return;
           }
@@ -1113,7 +1152,10 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
             stdResult.task_id = handle;
           }
 
-          // 若为同步任务配置，或者虽为异步但提取不到taskId（极大可能是报错/限流响应），则直接返回结束
+          if (options.isAsync && !stdResult.task_id?.trim()) {
+            safeResolve([stdResult, new Error("未收到有效任务编号，无法确认提交结果，请勿重复提交")]);
+            return;
+          }
           if (!options.isAsync || !stdResult.task_id) {
             safeResolve([stdResult, null]);
             return;
@@ -1128,7 +1170,7 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
             catch (e) { logger.warn("任务提交回调异常", e); }
           }
 
-          startPolling(taskId, stdResult);
+          startPolling(taskId);
         }
       };
 
@@ -1146,7 +1188,9 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
         options.submitPath,
         options.submitModel
       ).then(([res, err]) => {
-         if (err) safeResolve([null, err]); // 立刻挂掉
+         if (err && !isSubmitFired) safeResolve([null, err]);
+      }).catch((err) => {
+         if (!isSubmitFired) safeResolve([null, err instanceof Error ? err : new Error(String(err))]);
       });
     });
   }
@@ -1163,22 +1207,30 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
       if (options.requestAdapter !== "dashscope_messages_media") {
         return [null, new Error(`Unsupported AI media request adapter: ${String(options.requestAdapter)}`)];
       }
-      const maxImages = Math.max(1, options.inputPolicy?.maxImages ?? 5);
-      if (!Array.isArray(options.input.images) || options.input.images.length === 0) {
-        return [null, new Error("DashScope Media requires at least one image")];
-      }
-      if (options.input.images.length > maxImages) {
-        return [null, new Error(`DashScope Media accepts at most ${maxImages} images`)] ;
-      }
+      // Resuming only needs the saved handle. The original media may have
+      // expired or been removed from the device.
+      let reqBody = "";
+      if (options.existingTaskId == null) {
+        if (options.isAsync && !options.pollServiceName?.trim()) {
+          return [null, new Error("请先配置异步任务查询服务 pollServiceName")];
+        }
+        const maxImages = Math.max(1, options.inputPolicy?.maxImages ?? 5);
+        if (!Array.isArray(options.input?.images) || options.input.images.length === 0) {
+          return [null, new Error("DashScope Media requires at least one image")];
+        }
+        if (options.input.images.length > maxImages) {
+          return [null, new Error(`DashScope Media accepts at most ${maxImages} images`)] ;
+        }
 
-      const imageSources = await Promise.all(
-        options.input.images.map((source) => normalizeAIProxyMediaSource(source, options.inputPolicy)),
-      );
-      const reqBody = buildDashScopeMediaRequestBody(
-        options.input.prompt,
-        imageSources,
-        options.parameters,
-      );
+        const imageSources = await Promise.all(
+          options.input.images.map((source) => normalizeAIProxyMediaSource(source, options.inputPolicy)),
+        );
+        reqBody = buildDashScopeMediaRequestBody(
+          options.input.prompt,
+          imageSources,
+          options.parameters,
+        );
+      }
       return this.GenerateAndPollAIResource(context, reqBody, forceRefresh, {
         appId: options.appId,
         themeAuthor: options.themeAuthor,
@@ -1188,7 +1240,7 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
         submitPath: options.path,
         submitModel: options.model,
         isAsync: options.isAsync,
-        pollServiceName: options.pollServiceName || options.serviceName,
+        pollServiceName: options.pollServiceName,
         pollHeaders: options.pollHeaders,
         pollPath: options.pollPath,
         pollModel: options.pollModel,

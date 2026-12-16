@@ -9,7 +9,7 @@ const src = ts.createSourceFile("aiproxy-module.ts",
   readFileSync(new URL("../../lib/modules/aiproxy-module.ts", import.meta.url), "utf8"),
   ts.ScriptTarget.Latest, true);
 const methods = src.statements.find(n => ts.isClassDeclaration(n) && n.name.text === "AIProxyModule")
-  .members.filter(n => ["GenerateAndPollAIResource", "PollAITaskResult", "ExtractAIResourceResult"].includes(n.name?.getText(src)))
+  .members.filter(n => ["GenerateAndPollAIResource", "GenerateAndPollMediaResource", "PollAITaskResult", "ExtractAIResourceResult"].includes(n.name?.getText(src)))
   .map(n => n.getText(src)).join("\n");
 const compiled = ts.transpileModule("class Client {" + methods + "}", {
   compilerOptions: { target: ts.ScriptTarget.ES2020 },
@@ -33,7 +33,7 @@ function setup(responses, submission = { id: "provider", dcnodeTaskId: handle })
     pollServiceName: status.NODE_RESULT_SERVICE,
     buildPollPath() { throw Error("no provider path"); },
     buildPollReqBody() { throw Error("no provider body"); } };
-  return { calls, run: extra => client.GenerateAndPollAIResource({}, "generate-body", true, { ...options, ...extra }),
+  return { calls, client, run: extra => client.GenerateAndPollAIResource({}, "generate-body", true, { ...options, ...extra }),
     tick: () => tick(), stopped: () => !tick };
 }
 
@@ -77,5 +77,50 @@ test("unrecognized handles never fall back to a provider call", async () => {
   assert.equal(c.calls.length,0);
   assert.ok((await c.run({}))[1]);
   assert.equal(c.calls.length,1);
+  assert.ok(c.stopped());
+});
+
+test("invalid routes and empty recovery IDs cannot dispatch a paid generation", async () => {
+  for (const opts of [
+    {pollServiceName: undefined}, {pollServiceName: "  "}, {pollServiceName: "generate",buildPollPath:undefined},
+    {existingTaskId: "  "}, {existingTaskId:"abc", pollServiceName: undefined},
+    {existingTaskId:"dcjob1.invalid", pollServiceName:"other"},
+  ]) {
+    const c = setup([]);
+    assert.ok((await c.run(opts))[1]);
+    assert.equal(c.calls.length,0);
+    assert.ok(c.stopped());
+  }
+});
+
+test("media recovery uses the saved node handle even after a configuration change and input expiry", async () => {
+  const c = setup([{status:"SUCCEEDED",result:{video_url:"https://example.org/video.mp4"}}]);
+  const done = c.client.GenerateAndPollMediaResource({}, {
+    protocol:"dashscope_media", requestAdapter:"dashscope_messages_media",
+    existingTaskId:handle, serviceName:"generate", pollServiceName:"unrelated",
+  });
+  await c.tick();
+  const [result,err] = await done;
+  assert.equal(err,null);
+  assert.equal(result.task_id,handle);
+  assert.deepEqual(c.calls,[{service:status.NODE_RESULT_SERVICE,path:"/"+handle,body:"",refresh:false}]);
+});
+
+test("unknown submission results and empty completed orders are never reported as success", async () => {
+  const c = setup([], {status:"FAILED"});
+  assert.ok((await c.run({pollServiceName:"query"}))[1]);
+  assert.equal(c.calls.length,1);
+  assert.ok(c.stopped());
+  assert.throws(() => status.nodeResultState({status:"SUCCEEDED",result:{}}));
+  assert.equal(status.getAITaskStatusState({status:"UNSUCCESSFUL"}),"unknown");
+  assert.equal(status.getAITaskStatusState({status:"REJECTED"}),"failed");
+});
+
+test("a failed status wins over an echoed resource URL",async () => {
+  const c=setup([{status:"REJECTED",video_url:"https://example.org/preview.mp4"}]);
+  const done=c.run({existingTaskId:"existing",pollServiceName:"query",buildPollPath:undefined,buildPollReqBody:undefined});
+  await c.tick();
+  const [,error]=await done;
+  assert.equal(error.isTaskFailed,true);
   assert.ok(c.stopped());
 });
