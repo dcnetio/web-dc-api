@@ -20,3 +20,25 @@ export const getAITaskStatusState = (origin: any): AITaskStatusState => {
   if (statuses.length > 0 && statuses.every((status: string) => statusFinishedRe.test(status))) return "success";
   return "unknown";
 };
+
+// Reserved node service, never a provider or a generation endpoint.
+export const NODE_RESULT_SERVICE = "@dcnode/result";
+
+export function nodeResultPath(handle: unknown): string {
+  if (typeof handle !== "string" || !/^dcjob1\.[a-zA-Z0-9]{1,160}\.[a-f0-9]{64}$/.test(handle)) {
+    throw new Error("未获取到有效的节点任务编号，请核对节点版本和查询配置，勿重复提交生成请求");
+  }
+  return "/" + handle;
+}
+
+export function nodeResultState(envelope: any): "pending" | "success" | "failed" | "review" {
+  switch (envelope?.status) {
+    case "RUNNING": return "pending";
+    case "FAILED": return "failed";
+    case "REVIEW": return "review";
+    case "SUCCEEDED":
+      if (envelope.result && typeof envelope.result === "object" && !Array.isArray(envelope.result))
+        return "success";
+  }
+  throw new Error("无效的节点任务结果");
+}

@@ -27,7 +27,7 @@ import {
 } from "../common/types/types";
 import { AIProxyManager } from "../implements/aiproxy/manager";
 import { AIProxyRealtimeAudioSession } from "../implements/aiproxy/realtime-audio-session";
-import { getAITaskStatusState } from "./aiproxy/task-status";
+import { getAITaskStatusState, NODE_RESULT_SERVICE, nodeResultPath, nodeResultState } from "./aiproxy/task-status";
 import {
   AIProxyRealtimeVoiceSession,
   createAliyunRealtimeVoiceProtocolAdapter,
@@ -861,13 +861,19 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
       let isResolved = false;
       const safeResolve: typeof resolve = (v) => { if (!isResolved) { isResolved = true; resolve(v); } };
       
+      const readNodeResult = options.pollServiceName === NODE_RESULT_SERVICE;
       const startPolling = (taskId: string, initialResult?: any) => {
           if (!options.pollServiceName) {
             safeResolve([initialResult || null, new Error("若开启 isAsync 或使用了 existingTaskId，必须配置 pollServiceName")]);
             return;
           }
 
-          const pollInterval = Math.max(1000, options.pollIntervalMs || 3000); 
+          let nodePath = "";
+          if (readNodeResult) {
+            try { nodePath = nodeResultPath(taskId); }
+            catch (e) { safeResolve([null, e as Error]); return; }
+          }
+          const pollInterval = Math.max(1000, options.pollIntervalMs || (readNodeResult ? 10000 : 3000));
           const pollTimeout = options.pollTimeoutMs || 900000;
           const startTime = Date.now();
           let isPollingNow = false;
@@ -891,13 +897,15 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
                 // 动态构建发送给服务商查询节点的 JSON/Query
                 // 默认走 REST GET 风格：空 body + 路径末尾拼 taskId（即 GET /api/v1/tasks/{taskId}）
                 // 若需要 POST body 模式，显式传入 buildPollReqBody: (id) => JSON.stringify({ task_id: id })
-                const pollReqBody = options.buildPollReqBody
+                const pollReqBody = readNodeResult ? "" : options.buildPollReqBody
                      ? options.buildPollReqBody(taskId)
                      : "";
                 
                 // 动态判断路径：默认将 taskId 拼到路径末尾
                 let activePollPath: string;
-                if (options.buildPollPath) {
+                if (readNodeResult) {
+                     activePollPath = nodePath;
+                } else if (options.buildPollPath) {
                      activePollPath = options.buildPollPath(taskId);
                 } else {
                      const base = options.pollPath || "";
@@ -908,21 +916,51 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
                 const [pollResult, pollErr] = await this.PollAITaskResult(
                      context,
                      pollReqBody,
-                     forceRefresh,
+                     readNodeResult ? false : forceRefresh,
                      options.appId,
                      options.themeAuthor,
                      options.configTheme,
                      options.pollServiceName,
-                     options.pollHeaders,
+                     readNodeResult ? {} : options.pollHeaders,
                      activePollPath,
                      options.pollModel,
                      options.taskIdField,
                      options.expectedMediaType
                 );
 
+                if (isResolved) return;
                 if (pollErr) {
                      logger.warn(`轮询出现网络抖动(继续重试 | taskId: ${taskId}):`, pollErr);
                 } else if (pollResult) {
+                     if (readNodeResult) {
+                       const envelope = pollResult.origin_result;
+                       let state;
+                       try { state = nodeResultState(envelope); }
+                       catch (err) {
+                         clearInterval(timer);
+                         safeResolve([null, err as Error]);
+                         return;
+                       }
+                       if (state === "pending") {
+                         options.onPollTick?.(envelope);
+                         return;
+                       }
+                       clearInterval(timer);
+                       if (state !== "success") {
+                         const err = Object.assign(new Error(state === "failed"
+                           ? "任务执行失败" : "任务结果待核查，请勿重复提交"), {
+                           isTaskFailed: state === "failed", needsReview: state === "review",
+                         });
+                         safeResolve([pollResult, err]);
+                         return;
+                       }
+                       const completed = this.ExtractAIResourceResult(
+                         JSON.stringify(envelope.result), options.taskIdField, options.expectedMediaType);
+                       completed.task_id = taskId;
+                       safeResolve([completed, null]);
+                       options.onPollTick?.(completed.origin_result);
+                       return;
+                     }
                      // 触发每一次收到新信息的通知
                      if (options.onPollTick) {
                          options.onPollTick(pollResult.origin_result);
@@ -970,7 +1008,8 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
                           }
                      }
 
-                     if (hasResource || isExplicitFinished) {
+                     if (taskStatusState === "failed") isExplicitFailed = true;
+                     if (!isExplicitFailed && (hasResource || isExplicitFinished)) {
                           clearInterval(timer);
                           // 第3阶段（默认自动）：任务显式完成但轮询响应中没有任何资源 URL
                           // （如 laozhang veo：完成状态不带 URL，需 GET /v1/videos/{id}/content 下载字节流）
@@ -1067,6 +1106,13 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
           
           const stdResult = this.ExtractAIResourceResult(payloadText, options.taskIdField, options.expectedMediaType);
           
+          if (readNodeResult && options.isAsync) {
+            const handle = stdResult.origin_result?.dcnodeTaskId;
+            try { nodeResultPath(handle); }
+            catch (e) { safeResolve([stdResult, e as Error]); return; }
+            stdResult.task_id = handle;
+          }
+
           // 若为同步任务配置，或者虽为异步但提取不到taskId（极大可能是报错/限流响应），则直接返回结束
           if (!options.isAsync || !stdResult.task_id) {
             safeResolve([stdResult, null]);
@@ -1078,7 +1124,8 @@ export class AIProxyModule implements DCModule, IAIProxyOperations {
           
           // 触发“已成功提交”的回调，让前端可以拿到状态和进度
           if (options.onTaskSubmitted) {
-            options.onTaskSubmitted(taskId, stdResult.origin_result);
+            try { options.onTaskSubmitted(taskId, stdResult.origin_result); }
+            catch (e) { logger.warn("任务提交回调异常", e); }
           }
 
           startPolling(taskId, stdResult);

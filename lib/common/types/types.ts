@@ -318,17 +318,31 @@ export enum AIModelType {
  * 动态计费规则配置，序列化为 JSON 字符串后存入 AIProxyConfig.costRule。
  */
 export interface CostRuleConfig {
-  type: "lookup" | "linear" | "lookup_x_linear";
-  field: string; // 主字段路径（"." 分隔多级）；后计费时从响应体取（除非配置了 responseField）
+  type?: "lookup" | "linear" | "lookup_x_linear";
+  field?: string; // 主字段路径（"." 分隔多级）；后计费时从响应体取（除非配置了 responseField）
   durationField?: string; // lookup_x_linear：时长字段路径，单位秒
   table?: Record<string, number>; // lookup / lookup_x_linear：字段值 → 积分(每秒单价) 映射
   defaultCost?: number; // 查表未命中时兜底积分/单价
   rate?: number; // linear：每单位对应积分数
   min?: number; // 结果最小积分（0 不限）
   max?: number; // 结果最大积分（0 不限）
-  postPaid?: boolean; // true=后计费：请求时不扣费，响应返回后从响应体提取字段计算并扣除
+  postPaid?: boolean; // true 从最终成功响应取用量，false 从请求参数计价。是否后台查询由 taskPoll 决定
   responseField?: string; // 后计费模式下响应体中的计费字段路径；为空则复用 field
-  minBalance?: number; // 后计费模式下调用前要求用户剩余积分不低于此值；0 或未配置表示不检查
+  minBalance?: number; // 动态用量至少预留 1 启点
+  // 节点在后台核实任务结果，固定价和 Token 计价也可单独使用轮询选项。
+  taskPoll?: boolean;
+  taskIDField?: string; // 提交响应路径，留空沿用服务 taskIdField，再回退 output.task_id
+  taskPollURL?: string; // 可信的供应商查询 URL，在路径、查询参数或 POST JSON 中使用 {task_id}
+  taskPollMethod?: "GET" | "POST";
+  taskPollBody?: string; // POST JSON 模板，字符串值 "{task_id}" 将替换为实际任务号
+  taskPollAuth?: "auto" | "header" | "bearer" | "none";
+  taskPollIDField?: string; // 指定后要求查询响应返回匹配的任务号
+  taskStatusField?: string; // 查询响应中的状态字段路径
+  taskSuccessValue?: string; // 默认 SUCCEEDED，状态值忽略大小写
+  taskFailValues?: string[]; // 附加的终止失败状态，不要包含运行中状态
+  taskResultField?: string; // 可选，确认成功时还要求此路径有结果
+  taskPollIntervalSec?: number; // 默认 30 秒
+  taskMaxPollMins?: number; // 首轮查询时长，超时后节点继续后台核查
 }
 
 export interface AIProxyConfig {
@@ -346,10 +360,17 @@ export interface AIProxyConfig {
   dataFormat?: string; // 模型数据格式的key
   reqMethod?: string;
   isAsync?: boolean;
-  pollServiceName?: string;
+  pollServiceName?: string; // 应用查询服务名。@dcnode/result 读取节点原订单，节点查询供应商使用 costRule.taskPollURL
   taskIdField?: string;
   cost?: number; // 每次调用从全局积分桶扣减的积分数，0或未配置时默认为1
-  costRule?: string; // 动态计费规则JSON (CostRuleConfig)，配置后按请求体参数动态计算cost，覆盖cost字段
+  costRule?: string; // JSON.stringify(CostRuleConfig)。固定价和 Token 计价也可在此配置 taskPoll
+  // 请求 path 精确命中时，整体替换服务级价格和查询规则。
+  pathCosts?: Record<string, {
+    cost?: number;
+    costRule?: string;
+    inputTokenRate?: number;
+    outputTokenRate?: number;
+  }>;
   inputTokenRate?: number; // 按Token计费：每1000个输入Token消耗的积分数（配置后覆盖cost/costRule）
   outputTokenRate?: number; // 按Token计费：每1000个输出Token消耗的积分数（配置后覆盖cost/costRule）
   realtime?: AIProxyRealtimeConfig; // 实时调用扩展配置
