@@ -124,9 +124,10 @@ export async function GetRecord(
   dag: DAGCBOR,
   id: CID,
   key: SymmetricKey,
-  local: boolean = false
+  local: boolean = false,
+  signal?: AbortSignal
 ): Promise<IRecord> {
-  const blockData = await dag.get<Uint8Array>(id);
+  const blockData = await dag.get<Uint8Array>(id, { signal });
   const decrypt = await key.decrypt(blockData);
   const decoded =  dagCBOR.decode<RecordObj>(decrypt);
   if (!local) {
@@ -369,7 +370,7 @@ export class Record implements IRecord {
   blockID(): CID {
     return this._obj.block;
   }
-  async getBlock( bstore:Blocks): Promise<IPLDNode> {
+  async getBlock(bstore: Blocks, signal?: AbortSignal): Promise<IPLDNode> {
     if (this._block) {
       return this._block;
     }
@@ -390,7 +391,7 @@ export class Record implements IRecord {
     // for `get`. If `bstore.get` returns an async iterable, consume it;
     // otherwise treat it as a single Uint8Array.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const maybe = (bstore as any).get(targetBlockCid);
+    const maybe = (bstore as any).get(targetBlockCid, { signal });
     let data: Uint8Array;
     if (maybe && typeof maybe[Symbol.asyncIterator] === 'function') {
       const chunks: Uint8Array[] = [];

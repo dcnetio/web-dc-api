@@ -5,6 +5,7 @@ import {
   walletOrigin,
   walletUrl,
   walletWindowName,
+  wechatH5InMiniProgram,
   wechatOfficialAppId,
 } from "../../common/define";
 import { DCContext } from "../../../lib/interfaces/DCContext";
@@ -83,7 +84,12 @@ export class WalletManager {
     if (typeof window === "undefined" || window.top !== window || typeof navigator === "undefined") return false;
     const ua = navigator.userAgent;
     const wechat = window as Window & { __wxjs_environment?: string };
-    return /MicroMessenger/i.test(ua) && !/miniProgram/i.test(ua) && wechat.__wxjs_environment !== "miniprogram";
+    if (!/MicroMessenger/i.test(ua)) return false;
+    // 小程序 web-view 的 UA 同时含 MicroMessenger 与 miniProgram。默认仍按小程序处理
+    // （直接开钱包 iframe）；显式开启 wechatH5InMiniProgram 后与微信 H5 完全一致：
+    // showWechatLogin 弹窗 → beginFromDapp 生成 state → /redirect 中转 → 回跳开钱包 iframe。
+    const miniProgram = /miniProgram/i.test(ua) || wechat.__wxjs_environment === "miniprogram";
+    return miniProgram ? wechatH5InMiniProgram : true;
   }
 
   resolveLoginOptions(options: WalletLoginOptions = {}): WalletLoginOptions {

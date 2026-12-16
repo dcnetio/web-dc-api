@@ -251,7 +251,17 @@ export class DB implements App, IDB {
 
   async upgradeCollections(configs: ICollectionConfig[]): Promise<void> {
     for (const config of configs) {
-      await this.newCollection(config,true);
+      const current = this.collections.get(config.name);
+      if (current && !config.writeValidator && !config.readFilter &&
+          JSON.stringify(current.schema) === JSON.stringify(config.schema)) {
+        const expected = new Map<string, boolean>([["_id", true], ["_mod", false]]);
+        for (const index of config.indexes || []) expected.set(index.path, index.unique);
+        if (current.indexes.size === expected.size &&
+            [...expected].every(([path, unique]) => current.indexes.get(path)?.unique === unique)) {
+          continue;
+        }
+      }
+      await this.newCollection(config, true);
     }
   }
 
@@ -386,7 +396,9 @@ export class DB implements App, IDB {
     return collection;
   }
 
-  async close(): Promise<void> {}
+  async close(): Promise<void> {
+    if (this.connector) this.connector.closed = true;
+  }
 
   async reduce(events: Event[]): Promise<void> {
     const apply = async () => {
@@ -512,12 +524,21 @@ export class DB implements App, IDB {
     return this.handleNetRecords([rec], key);
   }
 
+  // Only the same record wrapper and key from the repair pass can reuse decoded events.
+  private repairEvents?: WeakMap<IThreadRecord, { key: ThreadKey; events: Event[] }>;
+
   async handleNetRecords(
     records: IThreadRecord[],
     key: ThreadKey
   ): Promise<Error | undefined> {
     const decodedEvents: Event[] = [];
     for (const rec of records) {
+      const cached = this.repairEvents?.get(rec);
+      if (cached && cached.key === key) {
+        this.repairEvents!.delete(rec);
+        decodedEvents.push(...cached.events);
+        continue;
+      }
       let event: any;
       try {
         if (!this.connector) {
@@ -564,7 +585,8 @@ export class DB implements App, IDB {
 
   async getNetRecordCreateTime(
     rec: IThreadRecord,
-    key: ThreadKey
+    key: ThreadKey,
+    signal?: AbortSignal
   ): Promise<BigInt> {
     let event: IThreadEvent;
     if (!this.connector) {
@@ -574,12 +596,12 @@ export class DB implements App, IDB {
       // 从记录中解码事件
       event = await threadEvent.EventFromRecord(
         this.connector?.net.bstore,
-        rec.value()
+        rec.value(), signal
       );
     } catch (err) {
       // 如果解码失败，尝试从块中获取事件
       try {
-        const block = await this.getBlockWithRetry(rec.value());
+        const block = await this.getBlockWithRetry(rec.value(), signal);
         event = await threadEvent.EventFromNode(block);
       } catch (decodeErr) {
         throw new Error(
@@ -593,7 +615,7 @@ export class DB implements App, IDB {
     let body: IPLDNode;
     try {
       // 获取事件的主体
-      body = await event.getBody(this.connector?.net.bstore, key.read());
+      body = await event.getBody(this.connector?.net.bstore, key.read(), signal);
     } catch (err) {
       throw new Error(
         `Error when getting body of event on thread ${
@@ -617,10 +639,11 @@ export class DB implements App, IDB {
     if (events.length === 0) {
       throw new Error("No events found in record");
     }
+    (this.repairEvents ??= new WeakMap()).set(rec, { key, events });
     return events[0]!.timestamp;
   }
 
-  private async getBlockWithRetry(rec: IRecord): Promise<any> {
+  private async getBlockWithRetry(rec: IRecord, signal?: AbortSignal): Promise<any> {
     let backoff = getBlockInitialTimeout;
     let lastError: Error | null = null;
     if (!this.connector) {
@@ -628,11 +651,13 @@ export class DB implements App, IDB {
     }
     // 重试循环
     for (let i = 1; i <= getBlockRetries; i++) {
+      if (signal?.aborted) throw new Error("History read cancelled");
       try {
         // 尝试获取块
-        const block = await rec.getBlock(this.connector?.net.bstore);
+        const block = await rec.getBlock(this.connector?.net.bstore, signal);
         return block; // 成功则立即返回
       } catch (err) {
+        if (signal?.aborted) throw err;
         lastError = err as Error;
         console.warn(`错误: 在第 ${i} 次重试中获取块 ${rec.cid()} 失败`);
         await new Promise((resolve) => setTimeout(resolve, backoff));

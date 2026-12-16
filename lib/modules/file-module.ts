@@ -1,7 +1,7 @@
 // modules/file-module.ts
 // 文件功能模块
 
-import { IFileOperations } from "../interfaces/file-interface";
+import type { IFileOperations, PeerFileOptions } from "../interfaces/file-interface";
 import { DCContext } from "../../lib/interfaces/DCContext";
 import { DCModule, CoreModuleName } from "../common/module-system";
 import { FileManager } from "../implements/file/manager";
@@ -226,7 +226,7 @@ export class FileModule implements DCModule, IFileOperations {
     cid: string,
     decryptKey: string,
     peerAddr: string,
-    options?: { signal?: AbortSignal; forceReconnect?: boolean },
+    options?: PeerFileOptions,
   ): Promise<[Uint8Array | null, Error | null]> {
     try {
       this.assertInitialized();

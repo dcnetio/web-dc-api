@@ -1,6 +1,6 @@
 {
   "name": "web-dc-api",
-  "version": "0.3.17",
+  "version": "0.3.18",
   "description": "一个革命性的去中心化 Web 开发 SDK，让您无需任何服务器即可构建完整的互联网应用",
   "type": "module",
   "sideEffects": false,
@@ -48,7 +48,7 @@
     "@helia/unixfs": "^7.0.0",
     "@ipld/dag-cbor": "^9.2.2",
     "@ipld/dag-pb": "^4.1.5",
-    "@libp2p/crypto": "5.1.17",
+    "@libp2p/crypto": "5.1.22",
     "@libp2p/interface": "^3.1.0",
     "@libp2p/interface-keys": "^1.0.8",
     "@libp2p/kad-dht": "16.2.6",
@@ -72,6 +72,7 @@
     "grpc-libp2p-client": "^0.0.56",
     "helia": "^6.0.0",
     "html2canvas": "^1.4.1",
+    "ipfs-unixfs-importer": "^16.0.2",
     "jose": "^6.0.8",
     "jwt-decode": "^4.0.0",
     "libp2p": "^3.1.7",
@@ -88,7 +89,7 @@
     "test": "test"
   },
   "overrides": {
-    "@libp2p/crypto": "5.1.17",
+    "@libp2p/crypto": "5.1.22",
     "@multiformats/multiaddr": "13.0.1",
     "@libp2p/record": "4.0.12"
   },

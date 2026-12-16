@@ -1,5 +1,12 @@
 import { SeekableFileStream } from "../implements/file/seekableFileStream";
 
+export interface PeerFileOptions {
+  signal?: AbortSignal;
+  forceReconnect?: boolean;
+  /** 每次从网络取到一个完整块时触发，缓存命中不重复计数。 */
+  onBlockReceived?: (blockCid: string) => void;
+}
+
 /**
  * 文件操作接口
  * 提供文件上传、下载、缓存等功能
@@ -63,7 +70,7 @@ export interface IFileOperations {
     cid: string,
     decryptKey: string,
     peerAddr: string,
-    options?: { signal?: AbortSignal; forceReconnect?: boolean },
+    options?: PeerFileOptions,
   ): Promise<[Uint8Array | null, Error | null]>;
   /**
    * 获取指定文件夹CID中指定路径的文件内容或目录列表
