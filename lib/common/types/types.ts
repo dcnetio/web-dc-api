@@ -57,8 +57,10 @@ export interface APPInfo {
 
 /** 本次钱包登录的选项；省略时使用默认值，不继承上一次调用。 */
 export interface WalletLoginOptions {
-  /** 默认 true。false 时钱包跳过快捷密码设置，每次连接均需重新登录。 */
+  /** 微信和短信登录始终跳过快捷密码，密码登录默认开启。 */
   needQuickPassword?: boolean;
+  /** 默认记住登录，与快捷密码独立。传 false 只保留当前页面会话。 */
+  rememberLogin?: boolean;
   /** 普通手机浏览器默认 phone，其他环境默认 wechat。用户仍可切换。 */
   loginMethod?: "wechat" | "phone" | "password";
 }
@@ -409,6 +411,7 @@ export interface ModelConfig {
 }
 
 export interface Account {
+  loginRemembered?: boolean;
   nftAccount: string; // NFT账号
   appAccount: Uint8Array; // 应用专用账号公钥
   account: string; // 存储账号公钥,appAccount的base32编码字符串

@@ -51,23 +51,6 @@ export const walletUrl = _walletOrigin + _baseUrl; // 钱包地址后面统一�
 export const wechatOfficialAppId =
   (globalThis as { walletWechatOfficialAppId?: string }).walletWechatOfficialAppId ||
   configPro.wechatOfficialAppId;
-// 小程序 web-view 内是否按微信 H5 处理（showWechatLogin 弹窗 → 顶层授权 → /redirect 中转）。
-// 默认 false：miniProgram 环境保持「直接开钱包 iframe」的既有行为，不影响已接入的小程序。
-// 开启方式（任选其一，入口级开关，避免全局默认改变体验）：
-//   1. DApp 页面在加载 SDK 前设置 globalThis.wechatH5InMiniProgram = true；
-//   2. DApp 页面 URL 带 ?wechatMpH5=1（小程序只需改自己打开的地址）。
-export const wechatH5InMiniProgram = (() => {
-  if (typeof globalThis !== "undefined" &&
-      (globalThis as { wechatH5InMiniProgram?: boolean }).wechatH5InMiniProgram === true) {
-    return true;
-  }
-  if (typeof location === "undefined") return false;
-  try {
-    return new URLSearchParams(location.search).get("wechatMpH5") === "1";
-  } catch {
-    return false;
-  }
-})();
 export const shouldReturnUserInfo = _shouldReturnUserInfo;
 export const walletWindowName = "walletWindow"; // 窗口名称
 export const dc_protocol = "/dc/thread/0.0.1";

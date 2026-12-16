@@ -81,6 +81,7 @@ function setup(failure) {
   };
   auth.assertInitialized = () => {};
   auth.walletManager = {
+    confirmWalletLogin: async () => { state.confirmedAfterTokens = state.tokens; },
     resolveLoginOptions: options => ({ ...(state.resumedOptions || options) }),
     openConnect: async () => { if (failure === 'wallet') throw failureError; return { ...account }; },
     getLoginInfo: async () => { if (failure === 'wallet') throw failureError; return { ...account }; },
@@ -255,3 +256,29 @@ for (const [name, login] of Object.entries(dappLogins)) {
     assert.equal(state.auth.context.dbThreadId, '');
   });
 }
+
+for (const name of ['wallet', 'restore']) {
+  test(name + ' only confirms storage after the DC token is issued', async () => {
+    const state = setup();
+    await logins[name](state.auth);
+    assert.equal(state.confirmedAfterTokens, 1);
+    const failed = setup('token');
+    await logins[name](failed.auth);
+    assert.equal(failed.confirmedAfterTokens, undefined);
+  });
+}
+
+test('explicit opt-out skips DApp account cache even with password login', async () => {
+  const state = setup();
+  state.iframe = true;
+  state.auth.walletManager.openConnect = async info => {
+    assert.equal(info, null);
+    return { appAccount: new Uint8Array([1]), accountInfo: { nftAccount: 'new' } };
+  };
+  const [, error] = await state.auth.accountLoginWithWallet({
+    needQuickPassword: true, loginMethod: 'password', rememberLogin: false,
+  });
+  assert.equal(error, null);
+  assert.equal(state.savedReads || 0, 0);
+  assert.equal(state.savedWrites || 0, 0);
+});

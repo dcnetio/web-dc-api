@@ -48,6 +48,7 @@ test('redirect restores original route and fresh-login policy, and consumes the 
   assert.equal(h.records.size, 0);
   assert.equal(resumed.resume().code, 'once');
   assert.equal(resumed.resume().options.needQuickPassword, false);
+  assert.equal(resumed.resume().options.rememberLogin, true);
   assert.equal(resumed.resume().options.loginMethod, 'wechat');
   assert.equal(new WechatRedirect('app', wallet).hasCallback(), false);
   resumed.clear();
@@ -203,3 +204,14 @@ test('DApp requests userinfo once and resumes with browser-validated state', t =
   assert.equal(window.location.href, original);
   assert.equal(h.records.size, 0);
 });
+
+for (const rememberLogin of [true, false]) {
+  test('preserves rememberLogin=' + rememberLogin + ' across WeChat navigation', t => {
+    const h = browser(t), original = window.location.href;
+    new WechatRedirect('app', wallet).begin(auth, state, { needQuickPassword: false, rememberLogin });
+    h.navigate(original.replace('#', '&dc_wechat_state=' + state + '&dc_wechat_code=once#'));
+    const callback = new WechatRedirect('app', wallet).resume();
+    assert.equal(callback.options.rememberLogin, rememberLogin);
+    assert.equal(callback.options.needQuickPassword, false);
+  });
+}

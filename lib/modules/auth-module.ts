@@ -47,7 +47,7 @@ export class AuthModule implements DCModule, IAuthOperations {
   readonly moduleName = CoreModuleName.AUTH;
   private context!: DCContext;
   private initialized: boolean = false;
-  private tokenTask: boolean = false;
+  private tokenTask: symbol | null = null;
   private unavailableConnections = new Set<DCConnectInfo>();
   private walletManager!: WalletManager;
 
@@ -93,6 +93,7 @@ export class AuthModule implements DCModule, IAuthOperations {
     accountInfo: AccountInfo = {} as AccountInfo,
     options: WalletLoginOptions = {},
   ): Promise<Account> {
+    let connected: Account | undefined;
     try {
       await this.assertInitialized();
 
@@ -100,6 +101,7 @@ export class AuthModule implements DCModule, IAuthOperations {
         throw new Error("dcClient is null");
       }
       const data = await this.walletManager.openConnect(accountInfo, options);
+      connected = data;
       const publicKey = new Ed25519PubKey(data.appAccount);
       const storageStatus = await this.checkStorageLogin(publicKey.toString());
       if (storageStatus === "grace") this.context.dbThreadId = "";
@@ -115,6 +117,7 @@ export class AuthModule implements DCModule, IAuthOperations {
       this.context.ethAddress = data.ethAccount;
       // 获取用户token
       await this.getUserToken(publicKey.string());
+      await this.walletManager.confirmWalletLogin(data);
       if (storageStatus === "active") await this.checkSpaceAfterLoginSafely(publicKey.toString());
 
       if (storageStatus === "grace") void this.renewStoragePlan();
@@ -122,11 +125,15 @@ export class AuthModule implements DCModule, IAuthOperations {
       this.startDcPeerTokenKeepValidTask();
       return data;
     } catch (error) {
+      if (connected?.loginRemembered) {
+        await this.walletManager.rollbackWalletLogin(connected).catch(() => logger.warn("撤销本次钱包登录保存失败"));
+      }
       throw error;
     }
   }
 
   async getLoginInfo(options: WalletLoginOptions = {}): Promise<[Account | null, Error | null]> {
+    let connected: Account | undefined;
     try {
       await this.assertInitialized();
 
@@ -134,6 +141,7 @@ export class AuthModule implements DCModule, IAuthOperations {
         throw new Error("dcClient is null");
       }
       const account: Account = await this.walletManager.getLoginInfo(options); // getLoginInfo 返回登录信息{nftAccount, appAccount, ethAccount}
+      connected = account;
       const publicKey = new Ed25519PubKey(account.appAccount);
       const storageStatus = await this.checkStorageLogin(publicKey.toString());
       if (storageStatus === "grace") this.context.dbThreadId = "";
@@ -145,6 +153,7 @@ export class AuthModule implements DCModule, IAuthOperations {
       this.context.ethAddress = account.ethAccount;
       // 获取用户token
       await this.getUserToken(publicKey.string());
+      await this.walletManager.confirmWalletLogin(account);
       if (storageStatus === "active") await this.checkSpaceAfterLoginSafely(publicKey.toString());
 
       if (storageStatus === "grace") void this.renewStoragePlan();
@@ -153,6 +162,9 @@ export class AuthModule implements DCModule, IAuthOperations {
       this.context.userInfo = account;
       return [account, null];
     } catch (error) {
+      if (connected?.loginRemembered) {
+        await this.walletManager.rollbackWalletLogin(connected).catch(() => logger.warn("撤销本次钱包登录保存失败"));
+      }
       return [null, error instanceof Error ? error : new Error(String(error))];
     }
   }
@@ -280,7 +292,8 @@ export class AuthModule implements DCModule, IAuthOperations {
       const loginOptions = this.walletManager.resolveLoginOptions(requestedOptions);
       let nAccountInfo = null;
       // 需要返回用户信息的情况下，而且没有传过来的时候，则需要从本地获取
-      if (loginOptions.needQuickPassword !== false && isIframeOpen()) {
+      const useSavedAccount = loginOptions.needQuickPassword !== false && loginOptions.rememberLogin !== false;
+      if (useSavedAccount && isIframeOpen()) {
         const currentAccount = await getData(store_account, "currentAccount");
         nAccountInfo =
           currentAccount && currentAccount.value
@@ -288,7 +301,7 @@ export class AuthModule implements DCModule, IAuthOperations {
             : undefined;
       }
       const account = await this.accountLoginWithWalletCall(nAccountInfo, loginOptions);
-      if (loginOptions.needQuickPassword !== false && account && account.accountInfo && account.accountInfo.nftAccount) {
+      if (useSavedAccount && account?.accountInfo?.nftAccount) {
         updateData(store_account, {
           key: "currentAccount",
           value: account.accountInfo,
@@ -301,8 +314,14 @@ export class AuthModule implements DCModule, IAuthOperations {
     }
   }
 
-  exitLogin(): void {
-    this.walletManager.exitLogin();
+  async setRememberLogin(enabled: boolean): Promise<void> {
+    await this.assertInitialized();
+    await this.walletManager.setRememberLogin(enabled);
+  }
+
+  async exitLogin(): Promise<void> {
+    this.stopTokenKeepValidTask();
+    await this.walletManager.exitLogin();
   }
 
   /**
@@ -936,7 +955,8 @@ export class AuthModule implements DCModule, IAuthOperations {
       if (this.tokenTask) {
         return [true, null];
       }
-      this.tokenTask = true;
+      const task = Symbol();
+      this.tokenTask = task;
 
       // 60秒一次心跳维持连接
       const period = 60 * 1000;
@@ -944,7 +964,7 @@ export class AuthModule implements DCModule, IAuthOperations {
       // 启动ticker
       logger.info("开始定时验证Token有效性任务");
       (async () => {
-        while (this.tokenTask) {
+        while (this.tokenTask === task) {
           try {
             if (
               this.context.connectedDc.client ||
@@ -976,7 +996,7 @@ export class AuthModule implements DCModule, IAuthOperations {
    * 停止token验证任务,不抛出异常
    */
   private stopTokenKeepValidTask(): void {
-    this.tokenTask = false;
+    this.tokenTask = null;
   }
 
   /**
