@@ -421,7 +421,7 @@ export class DB implements App, IDB {
         );
       }
     };
-    const run = () => {
+    const run = async (): Promise<void> => {
       if (typeof navigator !== "undefined" && navigator.locks?.request) {
         return navigator.locks.request(this.webLock, apply);
       }

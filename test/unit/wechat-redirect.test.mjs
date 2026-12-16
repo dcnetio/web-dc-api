@@ -15,7 +15,7 @@ const state = 'a'.repeat(64);
 const wallet = 'https://wallet.example/v1';
 const login = new URL(wallet + '/login?method=wechat');
 const auth = 'https://open.weixin.qq.com/connect/oauth2/authorize?' + new URLSearchParams({
-  appid: 'wx-official', redirect_uri: new URL('/redirect', wallet).href, state, scope: 'snsapi_base', response_type: 'code',
+  appid: 'wx-official', redirect_uri: new URL('/redirect', wallet).href, state, scope: 'snsapi_userinfo', response_type: 'code',
 });
 
 function browser(t) {
@@ -128,7 +128,7 @@ test('authorization handoff rejects external, wrong-state and wrong-version call
     ['redirect_uri', 'https://wallet.example/old/login'],
     ['redirect_uri', 'https://wallet.example/old/redirect'],
     ['redirect_uri', 'https://wallet.example/v1/home'],
-    ['state', 'b'.repeat(64)], ['scope', 'snsapi_login'], ['scope', 'snsapi_base,snsapi_userinfo'],
+    ['state', 'b'.repeat(64)], ['scope', 'snsapi_login'], ['scope', 'snsapi_base'], ['scope', 'snsapi_base,snsapi_userinfo'],
   ]) {
     const url = new URL(auth); url.searchParams.set(key, value);
     assert.throws(() => parseWechatRedirect(url.href, state, login), /Invalid/);
@@ -181,31 +181,25 @@ test('the new redirect stores only its original route, state and options and sti
   assert.equal(window.location.href, original);
 });
 
-test('user consent after a DApp silent exchange resumes with server state and original options', t => {
+test('DApp requests userinfo once and resumes with browser-validated state', t => {
   const h = browser(t);
-  const initialUrl = window.location.href;
-  const first = new WechatRedirect('app', wallet);
-  first.begin(auth, state, { needQuickPassword: false }, true);
-  h.navigate('https://dapp.example/app?dc_wechat_code=silent&dc_wechat_state=' + state);
-  const second = new WechatRedirect('app', wallet);
-  const pending = second.resume();
-  assert.equal(pending.dappInitiated, true);
-  const fresh = 'b'.repeat(64);
-  const consent = auth.replace(state, fresh).replace('snsapi_base', 'snsapi_userinfo');
-  assert.throws(() => parseWechatRedirect(consent + '&scope=snsapi_base', fresh, login), /Invalid/);
-  assert.throws(() => new WechatRedirect('other', wallet).begin(consent, fresh, {}), /补充授权/);
-  assert.throws(() => second.begin(consent.replace('wx-official', 'other'), fresh, {}), /补充授权/);
-  assert.throws(() => second.begin(consent.replace(fresh, state), state, {}), /补充授权/);
-  const bridge = second.begin(consent, fresh, pending.options);
-  assert.equal(new URLSearchParams(bridge.hash.slice(1)).get('authorizationUrl'), consent);
-  h.navigate('https://dapp.example/app?dc_wechat_code=confirmed&dc_wechat_state=' + fresh);
-  const third = new WechatRedirect('app', wallet);
-  const result = third.resume();
-  const another = 'c'.repeat(64);
-  assert.throws(() => third.begin(consent.replace(fresh, another), another, {}), /补充授权/);
-  assert.equal(result.dappInitiated, undefined);
-  assert.equal(result.state, fresh);
+  window.crypto = globalThis.crypto;
+  const original = window.location.href;
+  const bridge = new WechatRedirect('app', wallet).beginFromDapp('wx-official', { needQuickPassword: false });
+  const params = new URLSearchParams(bridge.hash.slice(1));
+  const nonce = params.get('state');
+  const raw = params.get('authorizationUrl');
+  const { auth } = parseWechatRedirect(raw, nonce, login);
+  assert.equal(auth.searchParams.get('scope'), 'snsapi_userinfo');
+  assert.equal(auth.searchParams.get('appid'), 'wx-official');
+  auth.searchParams.append('scope', 'snsapi_userinfo');
+  assert.throws(() => parseWechatRedirect(auth.href, nonce, login), /Invalid/);
+  h.navigate('https://dapp.example/app?dc_wechat_code=confirmed&dc_wechat_state=' + nonce);
+  const result = new WechatRedirect('app', wallet).resume();
+  assert.equal(result.dappInitiated, true);
+  assert.equal(result.state, nonce);
   assert.equal(result.code, 'confirmed');
   assert.equal(result.options.needQuickPassword, false);
-  assert.equal(window.location.href, initialUrl);
+  assert.equal(window.location.href, original);
+  assert.equal(h.records.size, 0);
 });
