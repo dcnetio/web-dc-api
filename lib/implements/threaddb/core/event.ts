@@ -26,7 +26,8 @@ export interface IThreadEvent extends IPLDNode {
    */  
   getHeader(   
     bstore: Blocks,
-    decryptKey?: SymmetricKey  
+    decryptKey?: SymmetricKey,
+    signal?: AbortSignal
   ): Promise<EventHeader>  
 
   /** 获取事件体的 CID */  
@@ -38,7 +39,8 @@ export interface IThreadEvent extends IPLDNode {
    */  
   getBody(   
     bstore: Blocks,
-    decryptKey?: SymmetricKey  
+    decryptKey?: SymmetricKey,
+    signal?: AbortSignal
   ): Promise<IPLDNode>  
 }  
 

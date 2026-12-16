@@ -24,7 +24,7 @@ export interface IRecord extends IPLDNode {
   blockID: () => CID  
   
   /** 异步加载内部区块 */  
-  getBlock: ( bstore:Blocks) => Promise<IPLDNode>  
+  getBlock: (bstore: Blocks, signal?: AbortSignal) => Promise<IPLDNode>
   
   /** 前一个记录的 CID */  
   prevID: () => CID | undefined 

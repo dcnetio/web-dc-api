@@ -72,8 +72,8 @@ test("data URI transport converts local image blobs before proxy submission", as
 
 test("default transport remains HTTPS-compatible with the app market flow", async () => {
   assert.equal(
-    await normalizeAIProxyMediaSource("https://nowcode.vip/ipfs/cid/photo.jpg"),
-    "https://nowcode.vip/ipfs/cid/photo.jpg",
+    await normalizeAIProxyMediaSource("https://synoframe.com/ipfs/cid/photo.jpg"),
+    "https://synoframe.com/ipfs/cid/photo.jpg",
   );
   await assert.rejects(
     normalizeAIProxyMediaSource("data:image/png;base64,AA=="),

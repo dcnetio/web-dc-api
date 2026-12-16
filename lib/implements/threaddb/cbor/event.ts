@@ -176,10 +176,11 @@ export async function EventFromNode(eNode: Node): Promise<NetEvent> {
  */
 export async function EventFromRecord(
   bstore: Blocks,
-  rec: IRecord
+  rec: IRecord,
+  signal?: AbortSignal
 ): Promise<NetEvent> {
   try {
-    const block = await rec.getBlock(bstore);
+    const block = await rec.getBlock(bstore, signal);
 
     // 检查是否已经是 Event
     if (block instanceof Event) {
@@ -239,10 +240,10 @@ export class Event implements NetEvent {
     return this._obj.header;
   }
 
-  async getHeader(bstore: Blocks, key?: SymmetricKey): Promise<NetEventHeader> {
+  async getHeader(bstore: Blocks, key?: SymmetricKey, signal?: AbortSignal): Promise<NetEventHeader> {
     if (!this._header) {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const blockData = await readBlockBytes((bstore as any).get(this._obj.header));
+      const blockData = await readBlockBytes((bstore as any).get(this._obj.header, { signal }));
 
       const headerNode = await cbornode.decode(blockData);
       this._header = new EventHeader(headerNode);
@@ -273,17 +274,17 @@ export class Event implements NetEvent {
     return this._obj.body;
   }
 
-  async getBody(bstore: Blocks, key?: SymmetricKey): Promise<IPLDNode> {
+  async getBody(bstore: Blocks, key?: SymmetricKey, signal?: AbortSignal): Promise<IPLDNode> {
     let k: SymmetricKey | null = null;
 
     if (key) {
-      const header = await this.getHeader(bstore, key);
+      const header = await this.getHeader(bstore, key, signal);
       k = await header.key();
     }
 
     if (!this._body) {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const block = await readBlockBytes((bstore as any).get(this._obj.body));
+      const block = await readBlockBytes((bstore as any).get(this._obj.body, { signal }));
 
       this._body = await cbornode.decode(block);
     }

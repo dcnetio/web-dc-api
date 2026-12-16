@@ -351,23 +351,28 @@ export class DBGrpcClient {
         this.client.protocol,
       );
       // 调用 gRPC 方法
+      // An old node database may have committed a partial index batch.
+      // Retry that exact page only, sharing the original RPC time budget.
+      const deadline = Date.now() + 120000;
       let responseData: Uint8Array;
-      try {
-        responseData = await grpcClient.unaryCall(
-          "/net.pb.Service/GetRecords",
-          messageBytes,
-          120000,
-        );
-      } catch (err: any) {
-        // 如果是 AggregateError，意味着所有尝试都失败了（libp2p 连接问题）
-        if (
-          err.name === "AggregateError" ||
-          err.message.includes("All promises were rejected")
-        ) {
-          // 转换为更明确的不可用错误，以便上层 net.ts 可以捕获并跳过该节点
-          throw new Error("UNAVAILABLE: All connection attempts failed");
+      for (let attempt = 0; ; attempt++) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw new Error("GetRecords timed out");
+        try {
+          responseData = await grpcClient.unaryCall(
+            "/net.pb.Service/GetRecords", messageBytes, remaining,
+          );
+          break;
+        } catch (err: any) {
+          const message = String(err?.message ?? err);
+          if (err?.name === "AggregateError" || message.includes("All promises were rejected")) {
+            throw new Error("UNAVAILABLE: All connection attempts failed");
+          }
+          const delay = 50 * 2 ** attempt;
+          if (attempt >= 3 || !message.endsWith("committed index scan paused; retry this page") ||
+              Date.now() + delay >= deadline) throw err;
+          await new Promise(resolve => setTimeout(resolve, delay));
         }
-        throw err;
       }
 
       // 解码响应

@@ -68,7 +68,7 @@ test('WeChat H5 opens the wallet with phone login only after choosing other meth
 });
 
 for (const needQuickPassword of [undefined, true, false]) {
-  test(`per-call options preserve quick-password policy ${needQuickPassword}`, async () => {
+  test(`password login preserves quick-password policy ${needQuickPassword}`, async () => {
     const manager = new Manager({ appInfo: { appId: 'app', appName: 'DApp' } });
     const expected = needQuickPassword !== false;
     assert.equal(new URL(manager.getWalletPageUrl({ needQuickPassword })).searchParams.get('needQuickPassword'), String(expected));
@@ -79,13 +79,34 @@ for (const needQuickPassword of [undefined, true, false]) {
     };
     await manager.initConfig(manager);
     manager.openWalletForChannel = async () => null;
-    await manager.openConnect({}, { needQuickPassword });
+    await manager.openConnect({}, { needQuickPassword, loginMethod: 'password' });
     assert.deepEqual(messages.map(message => message.type), ['init', 'connect']);
     assert.equal(messages[0].data.needQuickPassword, undefined);
     assert.equal(messages[0].data.loginMethod, undefined);
     assert.equal(messages[1].data.needQuickPassword, expected);
   });
 }
+
+// 微信登录、手机号验证码登录都已经有一次强验证，不再叠加本地快捷密码（双重验证）。
+test('WeChat and phone login disable the local quick password regardless of the caller flag', async () => {
+  for (const loginMethod of ['wechat', 'phone']) {
+    for (const needQuickPassword of [undefined, true, false]) {
+      const manager = new Manager({ appInfo: { appId: 'app' } });
+      let opened;
+      const sent = [];
+      manager.openWalletForChannel = async options => { opened = options; return null; };
+      manager.sendMessageToIframe = async message => {
+        sent.push(message);
+        return { data: { data: { message: { appAccount: 'key' } } } };
+      };
+      await manager.openConnect({}, { needQuickPassword, loginMethod });
+      assert.equal(opened.loginMethod, loginMethod);
+      assert.equal(opened.needQuickPassword, false);
+      assert.equal(new URL(manager.getWalletPageUrl(opened)).searchParams.get('needQuickPassword'), 'false');
+      assert.equal(sent.at(-1).data.needQuickPassword, false);
+    }
+  }
+});
 
 test('disabled quick password rejects saved-login restoration before contacting an older bridge', async () => {
   const manager = new Manager({ appInfo: {} });
@@ -156,12 +177,13 @@ test('login options do not carry over to the next call or read obsolete appInfo 
   };
   await manager.openConnect({}, { needQuickPassword: false, loginMethod: 'phone' });
   await manager.openConnect();
+  // 默认登录方式在 Node 环境下是 wechat，所以第二次的快捷密码被自动关掉。
   assert.deepEqual(sent.map(({ needQuickPassword, loginMethod }) => ({ needQuickPassword, loginMethod })), [
     { needQuickPassword: false, loginMethod: 'phone' },
-    { needQuickPassword: true, loginMethod: 'wechat' },
+    { needQuickPassword: false, loginMethod: 'wechat' },
   ]);
   assert.deepEqual(opened.map(url => url.searchParams.get('loginMethod')), ['phone', 'wechat']);
-  assert.deepEqual(opened.map(url => url.searchParams.get('needQuickPassword')), ['false', 'true']);
+  assert.deepEqual(opened.map(url => url.searchParams.get('needQuickPassword')), ['false', 'false']);
   assert.deepEqual(appInfo, { appId: 'app', needQuickPassword: false, loginMethod: 'password' });
 });
 
