@@ -94,7 +94,7 @@ export class WalletManager {
 
   resolveLoginOptions(options: WalletLoginOptions = {}): WalletLoginOptions {
     this.syncWechatApp();
-    return { ...(this.wechatRedirect.resume()?.options || options) };
+    return this.effectiveLoginOptions({ ...(this.wechatRedirect.resume()?.options || options) });
   }
 
   private defaultLoginMethod(): "phone" | "wechat" {
@@ -102,6 +102,22 @@ export class WalletManager {
     return !/MicroMessenger/i.test(ua) && /Android|iPhone|iPad|iPod|HarmonyOS|Mobile/i.test(ua)
       ? "phone"
       : "wechat";
+  }
+
+  // 登录方式与快捷密码策略归一化：
+  // 微信登录（公众号网页授权 / 小程序 web-view / 桌面扫码）和手机号验证码登录，本身
+  // 都已经包含一次强验证（微信授权 / 短信验证码），再要求设置或校验本地快捷密码属于
+  // 双重验证，所以这两种登录直接关掉快捷密码。只有账号密码登录保留调用方传的策略。
+  private effectiveLoginOptions(options: WalletLoginOptions = {}): WalletLoginOptions {
+    const loginMethod =
+      options.loginMethod === "phone" || options.loginMethod === "password" || options.loginMethod === "wechat"
+        ? options.loginMethod
+        : this.defaultLoginMethod();
+    return {
+      ...options,
+      loginMethod,
+      needQuickPassword: loginMethod === "password" ? options.needQuickPassword !== false : false,
+    };
   }
 
   private getWalletPageUrl(options: WalletLoginOptions = {}, callback?: WechatAuthorizationCallback): string {
@@ -547,11 +563,11 @@ export class WalletManager {
   ): Promise<Account> {
     this.syncWechatApp();
     const resumed = this.wechatRedirect.resume();
-    options = resumed?.options || options;
+    const effective = this.effectiveLoginOptions(resumed?.options || options);
     const requestOptions: Required<WalletLoginOptions> = {
-      needQuickPassword: options.needQuickPassword !== false,
-      loginMethod: options.loginMethod === "phone" || options.loginMethod === "password" || options.loginMethod === "wechat"
-        ? options.loginMethod
+      needQuickPassword: effective.needQuickPassword !== false,
+      loginMethod: effective.loginMethod === "phone" || effective.loginMethod === "password" || effective.loginMethod === "wechat"
+        ? effective.loginMethod
         : this.defaultLoginMethod(),
     };
     if (this.openConnectPromise) {
