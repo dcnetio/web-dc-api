@@ -1262,7 +1262,7 @@ export class DcUtil {
     nodeAddr: Multiaddr,
     type: number,
     oid: string,
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; requireCompletion?: boolean },
   ): Promise<void> {
     const signal = options?.signal;
     if (signal?.aborted) return;
@@ -1281,6 +1281,7 @@ export class DcUtil {
           type,
           oid,
           signal,
+          options?.requireCompletion,
         );
       } finally {
         releaseTransport();
@@ -1298,6 +1299,7 @@ export class DcUtil {
     type: number,
     oid: string,
     signal?: AbortSignal,
+    requireCompletion = false,
   ): Promise<void> {
     let nodeConn: any;
     const peerIdStr = getPeerIdString(nodeAddr);
@@ -1420,6 +1422,7 @@ export class DcUtil {
             if ((err as Error).message === firstChunkTimeoutMessage) {
               console.warn(firstChunkTimeoutMessage);
               abortStream(new Error(firstChunkTimeoutMessage));
+              if (requireCompletion) throw err;
               break;
             }
             throw err;
@@ -1448,6 +1451,7 @@ export class DcUtil {
                   `Transfer stream idle timeout after ${transfer_stream_idle_timeout / 1000}s`,
                 ),
               );
+              if (requireCompletion) throw err;
               break;
             }
             throw err;
@@ -1455,6 +1459,7 @@ export class DcUtil {
         }
 
         if (iteratorResult.done) {
+          if (requireCompletion) throw new Error("Source transfer ended before completion");
           break;
         }
 
@@ -1490,6 +1495,11 @@ export class DcUtil {
 
           if (parsedMessage) {
             if (parsedMessage.type === Http2_Type.Close) {
+              if (requireCompletion) {
+                const reply = oidfetch.pb.ErrorInformRequest.decode(parsedMessage.payload);
+                if (reply.error) throw new Error("Source transfer failed: " + reply.error);
+                if (!handshakeFlag) throw new Error("Source transfer closed before handshake");
+              }
               return;
             }
             if (!handshakeFlag && parsedMessage.type === Http2_Type.Handshake) {

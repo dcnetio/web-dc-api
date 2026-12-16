@@ -1059,20 +1059,10 @@ export class DC implements DCContext {
               if (verno) {
                 //获取本地localVersion
                 const localVersion = await this.db.loadVerno(threadid);
-                if (localVersion != verno) {
-                  //版本号不一致，需要升级表结构
-                  const err = await this.db.upgradeCollections(
-                    threadid,
-                    collections,
-                  );
-                  if (err) {
-                    return [null, err];
-                  }
-                  // 更新本地版本号
-                  await this.db.saveVerno(threadid, verno);
-                }
-                // 需要升级表结构
-                await this.db.upgradeCollections(threadid, collections);
+                // 同版本也检查缺失的集合和索引，但只持久化变更项。
+                const upgradeError = await this.db.upgradeCollections(threadid, collections);
+                if (upgradeError) return [null, upgradeError];
+                if (localVersion !== verno) await this.db.saveVerno(threadid, verno);
               }
               this.runPostLoginMaintenance(threadid, async (isIOS) => {
                 if (this.dbThreadId !== threadid) {
@@ -1093,7 +1083,8 @@ export class DC implements DCContext {
                 try {
                   const [counts, countErr] =
                     await this.db!.getDBRecordsCount(threadid);
-                  if (!countErr && counts >= Number(preCount) + 1000) {
+                  if (!countErr && counts >= Number(preCount) + 1000 &&
+                      await this.db!.historyComplete(threadid) && this.dbThreadId === threadid) {
                     const [threadInfo, fileBytes, exportErr] =
                       await this.db!.exportDBToFile(
                         threadid,
@@ -1115,7 +1106,10 @@ export class DC implements DCContext {
                           () => {},
                         );
                         if (!addErr && fileId) {
-                          const remark = `${fileId}|${counts}`;
+                          // Bind the exported heads and all encrypted rows to the account configuration.
+                          if (this.dbThreadId !== threadid) return;
+                          const digest = bytesToHex(await sha256(fileBytes));
+                          const remark = `${fileId}|${counts}|v1:${digest}`;
                           await this.setUserDefaultDB(
                             this,
                             threadid,
@@ -1159,6 +1153,7 @@ export class DC implements DCContext {
                 collections,
                 fid,
                 !this.isIOSBrowser(),
+                threadDBInfos[5],
               );
               if (syncError) return [null, syncError];
               const [dbinfo, error] = await this.db.getDBInfo(threadid);

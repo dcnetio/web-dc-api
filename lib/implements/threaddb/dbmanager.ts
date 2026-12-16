@@ -1,3 +1,5 @@
+import { sha256 as snapshotHash } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { PeerId } from "@libp2p/interface";
 import { multiaddr, Multiaddr as TMultiaddr } from "@multiformats/multiaddr";
 import { ThreadID } from "@textile/threads-id";
@@ -825,8 +827,12 @@ export class DBManager {
       }
 
       // Publish snapshot heads only after every document and index has committed.
-      await this.importDBStateFromReader(id, lineReader, readKey);
+      const verified = await this.importDBStateFromReader(id, lineReader, readKey,
+        stateValue, opts.snapshotDigest);
       await this.network.preLoadLogs(id, pbLogs);
+      if (verified && !reusedThread && pbLogs.length) {
+        await this.network.markSnapshotComplete(id);
+      }
 
     } catch (err: any) {
       console.error(`🚨 Fatal error during database preload: ${err instanceof Error ? err.message : err}`);
@@ -898,31 +904,30 @@ export class DBManager {
       throw Errors.ErrDBNotFound;
     }
 
-    // Create transaction
-    const txn = await db.datastore.newTransactionExtended(true);
-
-    try {
-        // Accumulating db records in memory.
-        // 注意：这里必须与 Go 端保持一致，只导出业务文档数据集合（前缀为 /db/collection），
-        // 绝不能写 "/" 把底层索引 /_index/ 等缓存账本一起导出去。导入时会自动触发新建索引。
-        const iter = await txn.queryExtended({ prefix: "/db/collection" });
-
-        for await (const res of iter) {
-          let line: string;
-          if (readKey) {
-            const encBytes = await readKey.encrypt(res.value);
-            const mValue = multibase.encode("base64", encBytes);
-            line = `${res.key}|${new TextDecoder().decode(mValue)}`;
-          } else {
-            const mValue = multibase.encode("base64", res.value);
-            line = `${res.key}|${new TextDecoder().decode(mValue)}`;
-            }
-
-        content += line + "\n";
+    // Read documents and their revisions (including tombstones) under the same
+    // lock as reduce. Encryption and file transfer must never hold this lock.
+    const collect = async () => {
+      const txn = await db.datastore.newTransactionExtended(true);
+      const rows: { key: string; value: Uint8Array }[] = [];
+      try {
+        for (const prefix of ["/db/collection/", "/db/event-revisions/"]) {
+          for await (const row of txn.queryExtended({ prefix })) {
+            if (row.key.startsWith(prefix)) rows.push(row);
+          }
+        }
+        return rows;
+      } finally {
+        await txn.discard();
       }
-
-      
-      await txn.discard();
+    };
+    try {
+      const rows = typeof navigator !== "undefined" && navigator.locks?.request
+        ? await navigator.locks.request(`webLock_db_${tId}`, collect) : await collect();
+      for (const row of rows) {
+        const bytes = readKey ? await readKey.encrypt(row.value) : row.value;
+        const value = multibase.encode("base64", bytes);
+        content += `${row.key}|${new TextDecoder().decode(value)}\n`;
+      }
 
       if (saveToFile) {
         // Create blob and trigger download
@@ -949,7 +954,6 @@ export class DBManager {
       return [threadInfo, fileBytes];
     } catch (err: any) {
       console.error(`🚨 Fatal error during database preload: ${err instanceof Error ? err.message : err}`);
-      await txn.discard();
       throw err;
     }
   }
@@ -963,8 +967,12 @@ export class DBManager {
   async importDBStateFromReader(
     id: ThreadID,
     lineReader: LineReader,
-    readKey: SymmetricKey
-  ): Promise<void> {
+    readKey: SymmetricKey,
+    header?: string,
+    expectedDigest?: string
+  ): Promise<boolean> {
+    const hash = header && expectedDigest && /^v1:[a-f0-9]{64}$/.test(expectedDigest)
+      ? snapshotHash.create().update(new TextEncoder().encode(header + "\n")) : undefined;
     const db = this.dbs.get(id.toString());
     if (!db) throw Errors.ErrDBNotFound;
 
@@ -976,6 +984,7 @@ export class DBManager {
       while (true) {
         const row = await lineReader.readLine();
         if (row === null) break;
+        hash?.update(new TextEncoder().encode(row + "\n"));
         const line = row.trim();
         if (!line) continue;
         const kv = line.split("|");
@@ -1031,6 +1040,9 @@ export class DBManager {
         }
       }
 
+      if (hash && "v1:" + bytesToHex(hash.digest()) !== expectedDigest) {
+        throw new Error("Snapshot digest mismatch");
+      }
       for (const { key, value } of pendingRevisions) {
         const documentKey = key.toString().replace("/db/event-revisions/", "/db/collection/");
         if (preservedDocuments.has(documentKey)) continue;
@@ -1050,16 +1062,18 @@ export class DBManager {
         } catch (error: any) {
           await txn.discard();
           if (error.code !== "SNAPSHOT_CONFLICT") throw error;
+          preservedDocuments.add(documentKey);
         }
       }
       for (const head of pendingHeads) {
         await (this.network as any).logstore.metadata.putBool(id, `/preloaded_head/${head}`, true);
       }
+      return !!hash && !preservedDocuments.size;
     };
     if (typeof navigator !== "undefined" && navigator.locks?.request) {
       return navigator.locks.request(`webLock_db_${id}`, apply);
     }
-    await apply();
+    return apply();
   }
 
   /**
@@ -1199,6 +1213,7 @@ export class DBManager {
     collectionInfos: ICollectionConfig[],
     fid?: string,
     multiPeersFlag: boolean = true,
+    snapshotDigest?: string,
   ): Promise<Error | null> {
     try {
       const tID = await this.decodeThreadId(threadid);
@@ -1265,6 +1280,7 @@ export class DBManager {
         logKey: logKey,
         block: block,
         fid: fid,
+        snapshotDigest,
       };
 
       const threadMultiaddr = new ThreadMuliaddr(dbMultiAddr, tID);
@@ -1277,6 +1293,19 @@ export class DBManager {
       }
       return error as Error;
     }
+  }
+
+  /** Manually replay unverified legacy history. Resolves false if no replay was needed. */
+  async repairHistory(thread: string): Promise<boolean> {
+    return this.network.repairHistory(ThreadID.fromString(thread));
+  }
+
+  pendingHistoryRepair(thread: string): Promise<boolean> | undefined {
+    return this.network.pendingHistoryRepair(thread);
+  }
+
+  async historyComplete(thread: string): Promise<boolean> {
+    return this.network.historyComplete(ThreadID.fromString(thread));
   }
 
   async getDBRecordsCount(threadid: string): Promise<number> {
