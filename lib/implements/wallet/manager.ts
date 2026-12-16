@@ -632,8 +632,8 @@ export class WalletManager {
       const data = response.data.data;
       if (data.success === false) throw new WalletError(this.getWalletErrorMessage(data, "钱包连接失败"));
       if (!data.message?.appAccount) throw new WalletError("openConnect appAccount is null");
-      // 只在支持新协议的桥上等待 SDK 完成登录，旧桥不支持设置消息。
-      if (options.rememberLogin === true && data.message.loginRemembered === false) {
+      // 新桥验签后直接保存。兼容仍需在获取令牌后确认的上一版钱包桥。
+      if (options.rememberLogin === true && typeof data.message.loginRemembered === "boolean") {
         this.pendingRememberLogin = data.message;
       }
       return data.message;
@@ -755,6 +755,8 @@ export class WalletManager {
 
   async confirmWalletLogin(account: Account): Promise<void> {
     if (this.pendingRememberLogin !== account) return;
+    this.pendingRememberLogin = null;
+    if (account.loginRemembered) return;
     try {
       await this.setRememberLogin(true, account.appAccount);
       account.loginRemembered = true;
@@ -762,6 +764,15 @@ export class WalletManager {
       // WebView 禁止持久化时，已验证的当前登录仍可使用。
       account.loginRemembered = false;
     }
+  }
+
+  // 仅撤销刚刚保存、但未通过 DC 登录检查的账号。普通刷新遇到网络错误时保留原会话。
+  async rollbackWalletLogin(account: Account): Promise<void> {
+    if (this.pendingRememberLogin !== account) return;
+    this.pendingRememberLogin = null;
+    if (!account.loginRemembered) return;
+    await this.setRememberLogin(false);
+    account.loginRemembered = false;
   }
 
   async setRememberLogin(enabled: boolean, appAccount = this.context.publicKey?.raw): Promise<void> {
@@ -1245,6 +1256,33 @@ export class WalletManager {
     );
     this.channelPort2 = messageChannel.port1;
   }
+  // 钱包域只保存密文，随机密钥按钱包和应用隔离在 DApp 域。
+  // 仅通过隐藏 iframe 的 MessageChannel 传递，不能放入授权 URL 或可见钱包的连接参数。
+  private loginStorageKey(message: SendMessage<any>): Uint8Array | undefined {
+    const { type, data } = message;
+    const save = type === "connect" ? data?.rememberLogin : type === "setRememberLogin" ? data?.enabled : undefined;
+    const read = type === "getLoginInfo" && data?.rememberLogin === true;
+    if (!read && save === undefined && type !== "exit") return;
+    const name = "dc_login_key_" + JSON.stringify([walletOrigin, this.context.appInfo.appId]);
+    try {
+      if (save === false || type === "exit") {
+        localStorage.removeItem(name);
+        return;
+      }
+      const stored = localStorage.getItem(name);
+      if (stored && /^[a-f0-9]{64}$/.test(stored)) {
+        return Uint8Array.from(stored.match(/../g)!, pair => parseInt(pair, 16));
+      }
+      if (read) return;
+      const key = crypto.getRandomValues(new Uint8Array(32));
+      localStorage.setItem(name, Array.from(key, byte => byte.toString(16).padStart(2, "0")).join(""));
+      return key;
+    } catch {
+      // DApp 存储受限时由钱包使用原有的 IndexedDB。
+      return;
+    }
+  }
+
   // 利用messageChannel通信
   private async sendMessageToIframe(
     message: SendMessage<any>,
@@ -1285,7 +1323,9 @@ export class WalletManager {
           resolve(event);
         };
         try {
-          target.postMessage(message, walletOrigin, [messageChannel.port2]);
+          const storageKey = target === iframe?.contentWindow ? this.loginStorageKey(message) : undefined;
+          const request = storageKey ? { ...message, data: { ...message.data, storageKey } } : message;
+          target.postMessage(request, walletOrigin, [messageChannel.port2]);
         } catch (error) {
           console.warn("sendMessageToIframe postMessage error", error);
           clearTimeout(timer);

@@ -587,3 +587,42 @@ test('desktop QR only toggles the current DApp wallet during an active connectio
   assert.equal(frame.style.display, 'block');
   assert.equal(frame.src, src);
 });
+
+test('a verified wallet login needs no second save and only its own failure can revoke it', async () => {
+  const manager = new Manager({ appInfo: { appId: 'app' } });
+  manager.openWalletForChannel = async () => null;
+  const sent = [];
+  manager.sendMessageToIframe = async message => {
+    sent.push(message);
+    return { data: { data: { success: true, message: { appAccount: Uint8Array.of(1), loginRemembered: true } } } };
+  };
+  const first = await manager.openConnect();
+  await manager.confirmWalletLogin(first);
+  await manager.rollbackWalletLogin(first);
+  assert.deepEqual(sent.map(m => m.type), ['connect']);
+  const second = await manager.openConnect();
+  await manager.rollbackWalletLogin(first);
+  await manager.rollbackWalletLogin(second);
+  assert.deepEqual(sent.at(-1), { type: 'setRememberLogin', data: { enabled: false } });
+  assert.equal(second.loginRemembered, false);
+});
+
+test('storage key is created only for remembered logins, isolated per app and erased on exit', t => {
+  const previous = globalThis.localStorage, records = new Map();
+  t.after(() => { globalThis.localStorage = previous; });
+  globalThis.localStorage = { getItem: name => records.get(name), setItem: (name, content) => records.set(name, content), removeItem: name => records.delete(name) };
+  const first = new Manager({ appInfo: { appId: 'app' } });
+  const second = new Manager({ appInfo: { appId: 'other' } });
+  const read = { type: 'getLoginInfo', data: { rememberLogin: true } };
+  const save = { type: 'connect', data: { rememberLogin: true } };
+  assert.equal(first.loginStorageKey(read), undefined);
+  const key = first.loginStorageKey(save);
+  assert.equal(key.length, 32);
+  assert.deepEqual(first.loginStorageKey(read), key);
+  assert.notDeepEqual(second.loginStorageKey(save), key);
+  first.loginStorageKey({ type: 'exit' });
+  assert.equal(first.loginStorageKey(read), undefined);
+  assert.equal(second.loginStorageKey(read).length, 32);
+  second.loginStorageKey({ type: 'setRememberLogin', data: { enabled: false } });
+  assert.equal(records.size, 0);
+});

@@ -266,7 +266,7 @@ const [account, error] = await dc.auth.accountLoginWithWallet({
 
 手动登录、微信回跳和启动恢复都应传入相同的 `rememberLogin` 设置。登录后可调用 `await dc.auth.setRememberLogin(enabled)` 立即保存或移除当前应用的凭据。关闭后当前页面仍能签名。`await dc.exit()` 同时清除当前登录和已保存的记录。省略 `rememberLogin` 时默认记住登录，即使设置了 `needQuickPassword: false` 也会保存。用户关闭自动登录后，DApp 应持续传入 `rememberLogin: false`。
 
-此功能需要同步更新 dcapi 和 wallet-iframe。钱包 iframe 使用 IndexedDB 和不可导出的 AES-GCM 密钥，按来源和应用 ID 隔离保存。首次接入需重新登录一次。浏览器限制存储时，手动登录仍可完成。DApp 应在登录成功且 `account.loginRemembered === true` 时记录可恢复标记，关闭开关或退出时删除标记。
+此功能需要同步更新 dcapi 和 wallet-iframe。钱包验签后，将 AES-GCM 加密的应用凭据保存在钱包域的 localStorage，随机密钥保存在 DApp 域，按来源和应用 ID 隔离。旧版加密的 IndexedDB 会话仍可读取。应用私钥只在钱包内使用。浏览器限制存储时仍可手动登录。自动登录开启时，刷新直接调用 `getLoginInfo`，无需 DApp 另存会话标记。
 
 微信浏览器和小程序 WebView 的顶层 H5 页面默认显示“微信授权登录 / 其他登录方式”弹框，无需额外开关。选择其他登录方式时打开钱包 iframe，并进入手机号登录。点击微信授权时，SDK 生成并保存 state，在前端组装授权 URL，经钱包域名根路径的 `/redirect` 中转页进入微信。授权回跳后，SDK 校验 `dc_wechat_state`、恢复原地址（含 query 和 hash），再由隐藏的钱包 iframe 兑换授权码。已绑定账号自动登录，首次使用该应用时自动注册。需要绑定手机号、恢复旧账号或处理错误时才显示表单。微信回跳始终免快捷密码。
 
@@ -275,7 +275,7 @@ const [account, error] = await dc.auth.accountLoginWithWallet({
 DApp 顶层导航会重新加载页面。应在 SDK 初始化消费回调参数前记录 `dc_wechat_state`、`dc_wechat_code` 或 `dc_wechat_error` 是否存在，首次登录或关闭自动登录时也应继续本次授权。已有启动恢复逻辑可调用：
 
 ```ts
-if (wechatReturning || (autoLoginEnabled && hasSavedSession)) {
+if (wechatReturning || autoLoginEnabled) {
   const [account, error] = await dc.auth.getLoginInfo({ rememberLogin: autoLoginEnabled });
   if (account && !error) onLoginSuccess(account);
 }

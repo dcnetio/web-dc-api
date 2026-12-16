@@ -93,6 +93,7 @@ export class AuthModule implements DCModule, IAuthOperations {
     accountInfo: AccountInfo = {} as AccountInfo,
     options: WalletLoginOptions = {},
   ): Promise<Account> {
+    let connected: Account | undefined;
     try {
       await this.assertInitialized();
 
@@ -100,6 +101,7 @@ export class AuthModule implements DCModule, IAuthOperations {
         throw new Error("dcClient is null");
       }
       const data = await this.walletManager.openConnect(accountInfo, options);
+      connected = data;
       const publicKey = new Ed25519PubKey(data.appAccount);
       const storageStatus = await this.checkStorageLogin(publicKey.toString());
       if (storageStatus === "grace") this.context.dbThreadId = "";
@@ -123,11 +125,15 @@ export class AuthModule implements DCModule, IAuthOperations {
       this.startDcPeerTokenKeepValidTask();
       return data;
     } catch (error) {
+      if (connected?.loginRemembered) {
+        await this.walletManager.rollbackWalletLogin(connected).catch(() => logger.warn("撤销本次钱包登录保存失败"));
+      }
       throw error;
     }
   }
 
   async getLoginInfo(options: WalletLoginOptions = {}): Promise<[Account | null, Error | null]> {
+    let connected: Account | undefined;
     try {
       await this.assertInitialized();
 
@@ -135,6 +141,7 @@ export class AuthModule implements DCModule, IAuthOperations {
         throw new Error("dcClient is null");
       }
       const account: Account = await this.walletManager.getLoginInfo(options); // getLoginInfo 返回登录信息{nftAccount, appAccount, ethAccount}
+      connected = account;
       const publicKey = new Ed25519PubKey(account.appAccount);
       const storageStatus = await this.checkStorageLogin(publicKey.toString());
       if (storageStatus === "grace") this.context.dbThreadId = "";
@@ -155,6 +162,9 @@ export class AuthModule implements DCModule, IAuthOperations {
       this.context.userInfo = account;
       return [account, null];
     } catch (error) {
+      if (connected?.loginRemembered) {
+        await this.walletManager.rollbackWalletLogin(connected).catch(() => logger.warn("撤销本次钱包登录保存失败"));
+      }
       return [null, error instanceof Error ? error : new Error(String(error))];
     }
   }
