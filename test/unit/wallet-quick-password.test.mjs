@@ -391,7 +391,7 @@ test('failed top-level navigation reports failure, removes pending state and per
   manager.openConnectPromise = Promise.resolve();
   manager.openConnectOptions = { needQuickPassword: false, loginMethod: 'wechat' };
   const authorizationUrl = 'https://open.weixin.qq.com/connect/oauth2/authorize?' + new URLSearchParams({
-    appid: 'wx', redirect_uri: 'https://wallet.example/redirect', state, scope: 'snsapi_base', response_type: 'code',
+    appid: 'wx', redirect_uri: 'https://wallet.example/redirect', state, scope: 'snsapi_userinfo', response_type: 'code',
   });
   const event = { origin: 'https://wallet.example', source,
     data: { type: 'wechatOAuthRedirect', data: { appId: 'app', authorizationUrl, authorizationId: state } },

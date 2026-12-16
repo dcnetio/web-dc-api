@@ -21,7 +21,7 @@ export function parseWechatRedirect(raw: string, state: string, walletPage: URL)
       auth.pathname !== "/connect/oauth2/authorize" ||
       auth.searchParams.get("state") !== state ||
       ["scope", "state", "redirect_uri", "response_type", "appid"].some(key => auth.searchParams.getAll(key).length !== 1) ||
-      !["snsapi_base", "snsapi_userinfo"].includes(auth.searchParams.get("scope") || "") ||
+      auth.searchParams.get("scope") !== "snsapi_userinfo" ||
       auth.searchParams.get("response_type") !== "code" ||
       !auth.searchParams.get("appid") ||
       redirect.origin !== walletPage.origin ||
@@ -38,8 +38,6 @@ interface Pending {
   returnUrl: string;
   expires: number;
   options: WalletLoginOptions;
-  officialAppId?: string;
-  userInfoRequested?: true;
   dappInitiated?: true;
   verifier?: string;
   secretKey?: string;
@@ -157,17 +155,8 @@ export class WechatRedirect {
   clear(): void { this.callback = null; }
 
   begin(authorizationUrl: string, state: string, options: WalletLoginOptions, dappInitiated?: true): URL {
-    const { auth, redirect } = parseWechatRedirect(authorizationUrl, state, this.login);
-    const officialAppId = auth.searchParams.get("appid")!;
-    const userInfo = auth.searchParams.get("scope") === "snsapi_userinfo";
-    if (userInfo) {
-      const previous = this.resume();
-      if (dappInitiated || !previous?.code || previous.userInfoRequested || previous.state === state ||
-          (previous.officialAppId && previous.officialAppId !== officialAppId)) {
-        throw new Error("微信补充授权与原登录不匹配，请重新登录");
-      }
-    }
-    const saved = this.saveDeparture(state, options, officialAppId, userInfo, dappInitiated);
+    const { redirect } = parseWechatRedirect(authorizationUrl, state, this.login);
+    const saved = this.saveDeparture(state, options, dappInitiated);
     const bridge = new URL(redirect);
     bridge.searchParams.set("wechatRedirect", "1");
     bridge.hash = new URLSearchParams({ authorizationUrl, state, returnUrl: saved.returnUrl }).toString();
@@ -182,14 +171,14 @@ export class WechatRedirect {
       appid: wechatAppId,
       redirect_uri: new URL("/redirect", this.login).href,
       response_type: "code",
-      scope: "snsapi_base",
+      scope: "snsapi_userinfo",
       state,
     }).toString();
     authorization.hash = "wechat_redirect";
     return this.begin(authorization.href, state, options, true);
   }
 
-  private saveDeparture(state: string, options: WalletLoginOptions, officialAppId: string, userInfo: boolean, dappInitiated?: true): Pending {
+  private saveDeparture(state: string, options: WalletLoginOptions, dappInitiated?: true): Pending {
     const returnUrl = httpUrl(window.location.href);
     for (const key of WECHAT_RETURN_PARAMS) {
       if (returnUrl.searchParams.has(key)) returnUrl.searchParams.delete(key);
@@ -198,7 +187,7 @@ export class WechatRedirect {
       state, appId: this.appId, wallet: this.login.href, returnUrl: returnUrl.href,
       expires: Date.now() + WECHAT_REDIRECT_TTL,
       options: { needQuickPassword: options.needQuickPassword !== false, loginMethod: "wechat" },
-      officialAppId, userInfoRequested: userInfo || undefined, dappInitiated,
+      dappInitiated,
     };
     window.sessionStorage.setItem(this.key, JSON.stringify(saved));
     if (window.sessionStorage.getItem(this.key) !== JSON.stringify(saved)) {
