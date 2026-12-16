@@ -1089,6 +1089,17 @@ export class WalletManager {
         //非钱包插件
         return;
       }
+      if (message.type === "wechatQrProcessing") {
+        const frame = document.getElementById(this.walletIframeId) as HTMLIFrameElement | null;
+        if (!this.openConnectPromise || this.openConnectOptions?.needQuickPassword !== false ||
+            event.origin !== walletOrigin || !frame?.contentWindow || event.source !== frame.contentWindow ||
+            message.appId !== this.context.appInfo.appId || typeof message.processing !== "boolean") return;
+        const query = new URL(frame.src).searchParams;
+        if (query.has("wechatReturning") || query.get("appId") !== message.appId) return;
+        // 保留原 iframe 和 MessagePort，需绑定、补输密码或重试时恢复显示。
+        frame.style.display = message.processing ? "none" : "block";
+        return;
+      }
       if (message.type === "wechatInteractionRequired") {
         const frame = document.getElementById(this.walletIframeId) as HTMLIFrameElement | null;
         if (!frame || !this.openConnectPromise || event.origin !== walletOrigin ||

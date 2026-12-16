@@ -556,3 +556,34 @@ test('only the current H5 callback can show the hidden wallet for interaction', 
   await manager.listenFromWallet(event);
   assert.equal(frame.style.display, 'block');
 });
+
+test('desktop QR only toggles the current DApp wallet during an active connection', async t => {
+  const previous = globalThis.document;
+  t.after(() => { globalThis.document = previous; });
+  const manager = new Manager({ appInfo: { appId: 'app' } });
+  const options = { loginMethod: 'wechat', needQuickPassword: false };
+  const src = manager.getWalletPageUrl(options);
+  const frame = { src, style: { display: 'block' }, contentWindow: {} };
+  globalThis.document = { getElementById: () => frame };
+  const data = { type: 'wechatQrProcessing', appId: 'app', processing: true };
+  const event = { origin: 'https://wallet.example', source: frame.contentWindow, data };
+  manager.openConnectOptions = options;
+  await manager.listenFromWallet(event);
+  manager.openConnectPromise = Promise.resolve();
+  for (const invalid of [
+    { ...event, origin: 'https://other.example' }, { ...event, source: {} },
+    { ...event, data: { ...data, appId: 'other' } }, { ...event, data: { ...data, processing: 'true' } },
+  ]) await manager.listenFromWallet(invalid);
+  frame.src = manager.getWalletPageUrl(options, { state: 's', code: 'once', dappInitiated: true });
+  await manager.listenFromWallet(event);
+  frame.src = src;
+  manager.openConnectOptions = { ...options, needQuickPassword: true };
+  await manager.listenFromWallet(event);
+  assert.equal(frame.style.display, 'block');
+  manager.openConnectOptions = options;
+  await manager.listenFromWallet(event);
+  assert.equal(frame.style.display, 'none');
+  await manager.listenFromWallet({ ...event, data: { ...data, processing: false } });
+  assert.equal(frame.style.display, 'block');
+  assert.equal(frame.src, src);
+});
