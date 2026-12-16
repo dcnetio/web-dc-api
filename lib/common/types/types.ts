@@ -59,7 +59,7 @@ export interface APPInfo {
 export interface WalletLoginOptions {
   /** 微信和短信登录始终跳过快捷密码，密码登录默认开启。 */
   needQuickPassword?: boolean;
-  /** 允许保存和恢复应用登录。省略时沿用原有快捷密码策略。 */
+  /** 默认记住登录，与快捷密码独立。传 false 只保留当前页面会话。 */
   rememberLogin?: boolean;
   /** 普通手机浏览器默认 phone，其他环境默认 wechat。用户仍可切换。 */
   loginMethod?: "wechat" | "phone" | "password";

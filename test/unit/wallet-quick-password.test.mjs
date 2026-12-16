@@ -63,7 +63,7 @@ test('WeChat H5 opens the wallet with phone login only after choosing other meth
   assert.deepEqual(opened, []);
   choose('other');
   await login;
-  assert.deepEqual(opened, [{ loginMethod: 'phone', needQuickPassword: false }]);
+  assert.deepEqual(opened, [{ loginMethod: 'phone', needQuickPassword: false, rememberLogin: true }]);
   assert.equal(messages[0].data.loginMethod, 'phone');
 });
 
@@ -84,6 +84,7 @@ for (const needQuickPassword of [undefined, true, false]) {
     assert.equal(messages[0].data.needQuickPassword, undefined);
     assert.equal(messages[0].data.loginMethod, undefined);
     assert.equal(messages[1].data.needQuickPassword, expected);
+    assert.equal(messages[1].data.rememberLogin, true);
   });
 }
 
@@ -104,14 +105,15 @@ test('WeChat and phone login disable the local quick password regardless of the 
       assert.equal(opened.needQuickPassword, false);
       assert.equal(new URL(manager.getWalletPageUrl(opened)).searchParams.get('needQuickPassword'), 'false');
       assert.equal(sent.at(-1).data.needQuickPassword, false);
+      assert.equal(sent.at(-1).data.rememberLogin, true);
     }
   }
 });
 
-test('disabled quick password rejects saved-login restoration before contacting an older bridge', async () => {
+test('explicit opt-out rejects restoration before contacting the bridge', async () => {
   const manager = new Manager({ appInfo: {} });
   manager.initCommChannel = () => assert.fail('must not restore a cached login');
-  await assert.rejects(manager.getLoginInfo({ needQuickPassword: false }), /重新登录/);
+  await assert.rejects(manager.getLoginInfo({ rememberLogin: false }), /重新登录/);
 });
 
 for (const loginMethod of [undefined, 'wechat', 'phone', 'password']) {
@@ -211,7 +213,7 @@ test('an in-progress login snapshots its options and rejects a conflicting concu
   assert.equal(sent[0].loginMethod, 'phone');
 });
 
-test('getLoginInfo resumes fresh OAuth and preserves the original no-cache policy', async () => {
+test('getLoginInfo defaults older WeChat callbacks to remembered login without a quick password', async () => {
   const manager = new Manager({ appInfo: { appId: 'app' } });
   let callback = { code: 'once', state: 'a'.repeat(64), options: { needQuickPassword: false, loginMethod: 'wechat' } };
   manager.wechatRedirect = {
@@ -230,6 +232,7 @@ test('getLoginInfo resumes fresh OAuth and preserves the original no-cache polic
   assert.equal(opened.searchParams.get('needQuickPassword'), 'false');
   assert.deepEqual(messages.map(m => m.type), ['connect']);
   assert.equal(messages[0].data.needQuickPassword, false);
+  assert.equal(messages[0].data.rememberLogin, true);
   assert.equal(callback, null);
   assert.equal(manager.getWalletPageUrl().includes('code='), false);
 });
@@ -315,9 +318,11 @@ test('cached-login retrieval retains the bridge-only path without an OAuth callb
   manager.initCommChannel = async () => {};
   manager.sendMessageToIframe = async message => {
     assert.equal(message.type, 'getLoginInfo');
+    assert.deepEqual(message.data, { needQuickPassword: false, rememberLogin: true });
     return { data: { data: { message: { appAccount: 'cached' } } } };
   };
   assert.equal((await manager.getLoginInfo()).appAccount, 'cached');
+  assert.equal((await manager.getLoginInfo({ needQuickPassword: false })).appAccount, 'cached');
 });
 
 for (const operation of ['signMessage', 'signEIP712Message', 'renewStorage']) {
@@ -504,9 +509,27 @@ test('only the latest opted-in wallet login can be confirmed once', async () => 
   await manager.confirmWalletLogin(first);
   await manager.confirmWalletLogin(disabled);
   assert.equal(saves.length, 0);
-  const latest = await start(true);
+  const latest = await manager.openConnect();
   await manager.confirmWalletLogin(latest);
   await manager.confirmWalletLogin(latest);
   assert.equal(latest.loginRemembered, true);
   assert.deepEqual(saves, [{ enabled: true, appAccount: latest.appAccount }]);
+});
+
+test('default rememberLogin does not override a WeChat opt-out at departure', async () => {
+  const manager = new Manager({ appInfo: { appId: 'app' } });
+  manager.wechatRedirect = {
+    resume: () => ({ options: { loginMethod: 'wechat', needQuickPassword: false, rememberLogin: false } }),
+    hasCallback: () => true, clear() {},
+  };
+  manager.openWalletForChannel = async () => null;
+  manager.sendMessageToIframe = async message => {
+    assert.equal(message.type, 'connect');
+    assert.equal(message.data.rememberLogin, false);
+    assert.equal(message.data.needQuickPassword, false);
+    return { data: { data: { message: { appAccount: 'public', loginRemembered: false } } } };
+  };
+  const result = await manager.getLoginInfo();
+  await manager.confirmWalletLogin(result);
+  assert.equal(result.loginRemembered, false);
 });

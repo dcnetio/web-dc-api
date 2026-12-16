@@ -48,6 +48,7 @@ test('redirect restores original route and fresh-login policy, and consumes the 
   assert.equal(h.records.size, 0);
   assert.equal(resumed.resume().code, 'once');
   assert.equal(resumed.resume().options.needQuickPassword, false);
+  assert.equal(resumed.resume().options.rememberLogin, true);
   assert.equal(resumed.resume().options.loginMethod, 'wechat');
   assert.equal(new WechatRedirect('app', wallet).hasCallback(), false);
   resumed.clear();

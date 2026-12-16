@@ -261,10 +261,10 @@ const [account, error] = await dc.auth.accountLoginWithWallet({
 | 登录参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `needQuickPassword` | 密码登录默认开启 | 微信和短信登录始终免快捷密码。 |
-| `rememberLogin` | 省略时沿用旧缓存策略 | 传入 DApp 的自动登录开关。开启时允许钱包保存和恢复应用登录，关闭时只保留当页会话。 |
+| `rememberLogin` | `true` | 传入 DApp 的自动登录开关。开启时允许钱包保存和恢复应用登录，关闭时只保留当页会话。 |
 | `loginMethod` | 普通手机浏览器为 `"phone"`，其他环境为 `"wechat"` | 可选 `"wechat"`、`"phone"` 或 `"password"`，用户仍可切换。微信/短信只提供应用账号，不提供 EVM 权限。 |
 
-手动登录、微信回跳和启动恢复都应传入相同的 `rememberLogin` 设置。登录后可调用 `await dc.auth.setRememberLogin(enabled)` 立即保存或移除当前应用的凭据。关闭后当前页面仍能签名。`await dc.exit()` 同时清除当前登录和已保存的记录。未传 `rememberLogin` 的调用保留原行为，免快捷密码登录只在当前页面有效。
+手动登录、微信回跳和启动恢复都应传入相同的 `rememberLogin` 设置。登录后可调用 `await dc.auth.setRememberLogin(enabled)` 立即保存或移除当前应用的凭据。关闭后当前页面仍能签名。`await dc.exit()` 同时清除当前登录和已保存的记录。省略 `rememberLogin` 时默认记住登录，即使设置了 `needQuickPassword: false` 也会保存。用户关闭自动登录后，DApp 应持续传入 `rememberLogin: false`。
 
 此功能需要同步更新 dcapi 和 wallet-iframe。钱包 iframe 使用 IndexedDB 和不可导出的 AES-GCM 密钥，按来源和应用 ID 隔离保存。首次接入需重新登录一次。浏览器限制存储时，手动登录仍可完成。DApp 应在登录成功且 `account.loginRemembered === true` 时记录可恢复标记，关闭开关或退出时删除标记。
 

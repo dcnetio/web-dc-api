@@ -111,9 +111,8 @@ export class WalletManager {
   // 双重验证，所以这两种登录直接关掉快捷密码。只有账号密码登录保留调用方传的策略。
   private effectiveLoginOptions(options: WalletLoginOptions = {}, pending?: WalletLoginOptions): WalletLoginOptions {
     // 回跳沿用发起授权时的方式。任一端明确关闭自动登录都不得保存。
-    if (pending) {
-      options = { ...options, ...pending, ...(options.rememberLogin === false && { rememberLogin: false }) };
-    }
+    const rememberLogin = options.rememberLogin !== false && pending?.rememberLogin !== false;
+    if (pending) options = { ...options, ...pending };
     const loginMethod =
       options.loginMethod === "phone" || options.loginMethod === "password" || options.loginMethod === "wechat"
         ? options.loginMethod
@@ -121,6 +120,7 @@ export class WalletManager {
     return {
       ...options,
       loginMethod,
+      rememberLogin,
       needQuickPassword: loginMethod === "password" ? options.needQuickPassword !== false : false,
     };
   }
@@ -701,7 +701,7 @@ export class WalletManager {
     // A fresh OAuth callback must never be replaced by a cached account login.
     if (this.wechatRedirect.hasCallback()) return this.openConnect({} as AccountInfo, options);
     this.pendingRememberLogin = null;
-    if (!(options.rememberLogin ?? (options.needQuickPassword !== false))) {
+    if (options.rememberLogin === false) {
       throw new WalletError("此应用需要重新登录");
     }
     return new Promise(async (resolve, reject) => {
@@ -713,8 +713,8 @@ export class WalletManager {
       }
       const message = {
         type: "getLoginInfo",
-        // 显式请求自动登录时，旧桥应拒绝读取旧版快捷密码缓存。
-        data: { needQuickPassword: options.rememberLogin === undefined, rememberLogin: options.rememberLogin },
+        // 只恢复新版加密会话，旧桥收到 needQuickPassword:false 时会拒绝读取旧缓存。
+        data: { needQuickPassword: false, rememberLogin: true },
       };
       this.sendMessageToIframe(message, 10000)
         .then((response) => {

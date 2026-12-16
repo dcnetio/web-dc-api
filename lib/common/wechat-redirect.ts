@@ -190,7 +190,7 @@ export class WechatRedirect {
       options: {
         needQuickPassword: options.needQuickPassword !== false,
         loginMethod: "wechat",
-        ...(options.rememberLogin !== undefined && { rememberLogin: options.rememberLogin }),
+        rememberLogin: options.rememberLogin !== false,
       },
       dappInitiated,
     };
