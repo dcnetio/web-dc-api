@@ -203,3 +203,14 @@ test('DApp requests userinfo once and resumes with browser-validated state', t =
   assert.equal(window.location.href, original);
   assert.equal(h.records.size, 0);
 });
+
+for (const rememberLogin of [true, false]) {
+  test('preserves rememberLogin=' + rememberLogin + ' across WeChat navigation', t => {
+    const h = browser(t), original = window.location.href;
+    new WechatRedirect('app', wallet).begin(auth, state, { needQuickPassword: false, rememberLogin });
+    h.navigate(original.replace('#', '&dc_wechat_state=' + state + '&dc_wechat_code=once#'));
+    const callback = new WechatRedirect('app', wallet).resume();
+    assert.equal(callback.options.rememberLogin, rememberLogin);
+    assert.equal(callback.options.needQuickPassword, false);
+  });
+}

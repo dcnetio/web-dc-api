@@ -1326,6 +1326,8 @@ export class DC implements DCContext {
    * 退出并清理资源
    */
   async exit() {
+    this.userInfo = null;
+    this.accountInfo = {} as AccountInfo;
     this.AccountBackupDc = {}; // 清理账号备份连接信息
     this.publicKey = undefined; // 清理公钥
     this.dbThreadId = ""; // 清理数据库ID
@@ -1333,7 +1335,7 @@ export class DC implements DCContext {
 
     // 清空iframe的私钥公钥
     if (this.auth) {
-      this.auth.exitLogin();
+      await this.auth.exitLogin();
     }
     logger.info("DC已退出并清理资源");
   }

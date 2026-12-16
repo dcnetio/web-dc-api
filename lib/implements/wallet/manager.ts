@@ -55,8 +55,9 @@ export class WalletManager {
   private iframeLoaded = false;
   private bridgeInitPromise: Promise<boolean> | null = null;
   private walletIframeLoadPromise: Promise<boolean> | null = null;
+  private pendingRememberLogin: Account | null = null;
   private openConnectPromise: Promise<Account> | null = null;
-  private openConnectOptions: Required<WalletLoginOptions> | null = null;
+  private openConnectOptions: WalletLoginOptions | null = null;
   private messageListener: ((event: MessageEvent) => void) | null = null;
   private walletChannelSetup: Promise<void> | null = null;
   constructor(context: DCContext) {
@@ -94,7 +95,7 @@ export class WalletManager {
 
   resolveLoginOptions(options: WalletLoginOptions = {}): WalletLoginOptions {
     this.syncWechatApp();
-    return this.effectiveLoginOptions({ ...(this.wechatRedirect.resume()?.options || options) });
+    return this.effectiveLoginOptions(options, this.wechatRedirect.resume()?.options);
   }
 
   private defaultLoginMethod(): "phone" | "wechat" {
@@ -108,7 +109,11 @@ export class WalletManager {
   // 微信登录（公众号网页授权 / 小程序 web-view / 桌面扫码）和手机号验证码登录，本身
   // 都已经包含一次强验证（微信授权 / 短信验证码），再要求设置或校验本地快捷密码属于
   // 双重验证，所以这两种登录直接关掉快捷密码。只有账号密码登录保留调用方传的策略。
-  private effectiveLoginOptions(options: WalletLoginOptions = {}): WalletLoginOptions {
+  private effectiveLoginOptions(options: WalletLoginOptions = {}, pending?: WalletLoginOptions): WalletLoginOptions {
+    // 回跳沿用发起授权时的方式。任一端明确关闭自动登录都不得保存。
+    if (pending) {
+      options = { ...options, ...pending, ...(options.rememberLogin === false && { rememberLogin: false }) };
+    }
     const loginMethod =
       options.loginMethod === "phone" || options.loginMethod === "password" || options.loginMethod === "wechat"
         ? options.loginMethod
@@ -563,21 +568,17 @@ export class WalletManager {
   ): Promise<Account> {
     this.syncWechatApp();
     const resumed = this.wechatRedirect.resume();
-    const effective = this.effectiveLoginOptions(resumed?.options || options);
-    const requestOptions: Required<WalletLoginOptions> = {
-      needQuickPassword: effective.needQuickPassword !== false,
-      loginMethod: effective.loginMethod === "phone" || effective.loginMethod === "password" || effective.loginMethod === "wechat"
-        ? effective.loginMethod
-        : this.defaultLoginMethod(),
-    };
+    const requestOptions = this.effectiveLoginOptions(options, resumed?.options);
     if (this.openConnectPromise) {
       if (this.openConnectOptions?.needQuickPassword !== requestOptions.needQuickPassword ||
+          this.openConnectOptions?.rememberLogin !== requestOptions.rememberLogin ||
           this.openConnectOptions?.loginMethod !== requestOptions.loginMethod) {
         throw new WalletError("已有登录请求正在进行，请等待完成后使用其他登录选项");
       }
       return this.openConnectPromise;
     }
 
+    this.pendingRememberLogin = null;
     this.openConnectOptions = requestOptions;
     const connectPromise = this.openConnectInternal(accountInfo, requestOptions, resumed || undefined);
     this.openConnectPromise = connectPromise;
@@ -622,6 +623,7 @@ export class WalletManager {
           attach: callback?.ticket ? JSON.stringify({ wechatHandoff: { ticket: callback.ticket, verifier: callback.verifier, secretKey: callback.secretKey, state: callback.state } }) : "",
           themeColor: this.context.appInfo.themeColor,
           needQuickPassword: options.needQuickPassword !== false,
+          rememberLogin: options.rememberLogin,
           loginMethod: options.loginMethod || this.defaultLoginMethod(),
         },
       }, walletConnectTimeout);
@@ -629,6 +631,10 @@ export class WalletManager {
       const data = response.data.data;
       if (data.success === false) throw new WalletError(this.getWalletErrorMessage(data, "钱包连接失败"));
       if (!data.message?.appAccount) throw new WalletError("openConnect appAccount is null");
+      // 只在支持新协议的桥上等待 SDK 完成登录，旧桥不支持设置消息。
+      if (options.rememberLogin === true && data.message.loginRemembered === false) {
+        this.pendingRememberLogin = data.message;
+      }
       return data.message;
     } catch (error) {
       console.warn("openConnect error", error);
@@ -694,7 +700,8 @@ export class WalletManager {
     this.syncWechatApp();
     // A fresh OAuth callback must never be replaced by a cached account login.
     if (this.wechatRedirect.hasCallback()) return this.openConnect({} as AccountInfo, options);
-    if (options.needQuickPassword === false) {
+    this.pendingRememberLogin = null;
+    if (!(options.rememberLogin ?? (options.needQuickPassword !== false))) {
       throw new WalletError("此应用需要重新登录");
     }
     return new Promise(async (resolve, reject) => {
@@ -706,7 +713,8 @@ export class WalletManager {
       }
       const message = {
         type: "getLoginInfo",
-        data: { needQuickPassword: options.needQuickPassword !== false },
+        // 显式请求自动登录时，旧桥应拒绝读取旧版快捷密码缓存。
+        data: { needQuickPassword: options.rememberLogin === undefined, rememberLogin: options.rememberLogin },
       };
       this.sendMessageToIframe(message, 10000)
         .then((response) => {
@@ -744,42 +752,39 @@ export class WalletManager {
     });
   }
 
-  // 退出登录 清除iframe中的私钥和公钥
-  exitLogin = (): Promise<boolean> => {
-    return new Promise((resolve, reject) => {
-      // 私钥是否存在，存在清楚，不存在发送iframe
-      if (this.context.privateKey) {
-        this.context.privateKey = undefined;
-        this.context.publicKey = undefined;
-        resolve(true);
-        return;
-      }
-      const message = {
-        type: "exit",
-      };
-      this.sendMessageToIframe(message, 60000)
-        .then((response) => {
-          if (!response || !response.data || !response.data.data) {
-            console.warn("exitLogin response is null");
-            reject(new WalletError("exitLogin response is null"));
-            return;
-          }
-          const data = response.data?.data;
-          const messageData = data.message;
-          if (data.success === false) {
-            console.warn("exitLogin error", message);
-            reject(
-              new WalletError(this.getWalletErrorMessage(data, "退出钱包失败")),
-            );
-            return;
-          }
-          resolve(messageData);
-        })
-        .catch((error) => {
-          console.warn("exitLogin error", error);
-          reject(error);
-        });
-    });
+  async confirmWalletLogin(account: Account): Promise<void> {
+    if (this.pendingRememberLogin !== account) return;
+    try {
+      await this.setRememberLogin(true, account.appAccount);
+      account.loginRemembered = true;
+    } catch {
+      // WebView 禁止持久化时，已验证的当前登录仍可使用。
+      account.loginRemembered = false;
+    }
+  }
+
+  async setRememberLogin(enabled: boolean, appAccount = this.context.publicKey?.raw): Promise<void> {
+    this.pendingRememberLogin = null;
+    if (enabled && !appAccount) throw new WalletError("请先登录钱包");
+    const response = await this.sendMessageToIframe({
+      type: "setRememberLogin", data: enabled ? { enabled, appAccount } : { enabled },
+    }, 10000, false);
+    if (response?.data?.data?.success !== true) throw new WalletError("无法更新自动登录设置");
+  }
+
+  // 退出时等待钱包清除已保存的登录，避免刷新后恢复刚退出的账号。
+  exitLogin = async (): Promise<boolean> => {
+    this.pendingRememberLogin = null;
+    const localOnly = this.context.privateKey && !this.iframeLoaded;
+    this.context.privateKey = undefined;
+    this.context.publicKey = undefined;
+    if (localOnly) return true;
+
+    const response = await this.sendMessageToIframe({ type: "exit" }, 10000);
+    const data = response?.data?.data;
+    if (!data) throw new WalletError("exitLogin response is null");
+    if (data.success === false) throw new WalletError(this.getWalletErrorMessage(data, "退出钱包失败"));
+    return true;
   };
 
   /**

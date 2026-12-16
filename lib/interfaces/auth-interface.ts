@@ -23,7 +23,7 @@ export interface IAuthOperations {
   /**
    * 账户登录通过钱包
    * 主题色可通过初始化 DC 时的 appInfo.themeColor 传递给钱包。
-   * @param options 本次登录选项，默认需要快捷密码并使用微信授权入口
+   * @param options 本次登录选项，微信和短信登录免快捷密码
    * @returns 是否登录成功
    */
   accountLoginWithWallet(options?: WalletLoginOptions): Promise<[Account | null, Error | null]>;
@@ -216,5 +216,8 @@ export interface IAuthOperations {
   /**
    * 退出登录
    */
-  exitLogin(): void;
+  exitLogin(): Promise<void>;
+
+  /** 立即保存或移除当前应用的登录凭据，不结束本次登录。 */
+  setRememberLogin(enabled: boolean): Promise<void>;
 }

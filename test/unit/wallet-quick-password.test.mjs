@@ -432,3 +432,81 @@ test('failed wallet channel setup releases duplicate notifications and allows a 
   assert.equal(attempts, 2);
   assert.equal(posts.length, 1);
 });
+
+test('rememberLogin is independent of the quick password and part of the connect lock', async () => {
+  const manager = new Manager({ appInfo: { appId: 'app' } });
+  const sent = [];
+  manager.initCommChannel = async () => {};
+  manager.openWalletForChannel = async () => null;
+  manager.sendMessageToIframe = async message => {
+    sent.push(message);
+    return { data: { data: { success: true, message: { appAccount: 'public' } } } };
+  };
+  const login = manager.openConnect({}, { loginMethod: 'wechat', rememberLogin: true });
+  await assert.rejects(manager.openConnect({}, { loginMethod: 'wechat', rememberLogin: false }), /其他登录选项/);
+  await login;
+  assert.equal(sent[0].data.needQuickPassword, false);
+  assert.equal(sent[0].data.rememberLogin, true);
+  await manager.getLoginInfo({ needQuickPassword: false, rememberLogin: true });
+  assert.equal(sent[1].type, 'getLoginInfo');
+  assert.equal(sent[1].data.rememberLogin, true);
+  await assert.rejects(manager.getLoginInfo({ needQuickPassword: true, rememberLogin: false }), /重新登录/);
+  await manager.setRememberLogin(false);
+  assert.deepEqual(sent[2], { type: 'setRememberLogin', data: { enabled: false } });
+});
+
+test('fresh OAuth completes even if rememberLogin was disabled during navigation', async () => {
+  const manager = new Manager({ appInfo: { appId: 'app' } });
+  manager.wechatRedirect = {
+    resume: () => ({ options: { loginMethod: 'wechat', needQuickPassword: false, rememberLogin: true } }),
+    hasCallback: () => true, clear() {},
+  };
+  manager.openWalletForChannel = async () => null;
+  manager.sendMessageToIframe = async message => {
+    assert.equal(message.type, 'connect');
+    assert.equal(message.data.rememberLogin, false);
+    assert.equal(message.data.needQuickPassword, false);
+    return { data: { data: { message: { appAccount: 'public' } } } };
+  };
+  await manager.getLoginInfo({ rememberLogin: false });
+});
+
+test('exit waits for the loaded bridge even when a local key exists', async () => {
+  const context = { appInfo: { appId: 'app' }, privateKey: {}, publicKey: {} };
+  const manager = new Manager(context);
+  manager.iframeLoaded = true;
+  let sent = false;
+  manager.sendMessageToIframe = async message => {
+    assert.equal(message.type, 'exit');
+    sent = true;
+    return { data: { data: { success: true } } };
+  };
+  assert.equal(await manager.exitLogin(), true);
+  assert.equal(sent, true);
+  assert.equal(context.privateKey, undefined);
+  assert.equal(context.publicKey, undefined);
+});
+
+test('only the latest opted-in wallet login can be confirmed once', async () => {
+  const manager = new Manager({ appInfo: { appId: 'app' } });
+  manager.openWalletForChannel = async () => null;
+  const saves = [];
+  manager.sendMessageToIframe = async message => {
+    if (message.type === 'connect') return { data: { data: { message: {
+      appAccount: Uint8Array.of(1,2), loginRemembered: false,
+    } } } };
+    saves.push(message.data);
+    return { data: { data: { success: true } } };
+  };
+  const start = rememberLogin => manager.openConnect({}, { loginMethod: 'wechat', rememberLogin });
+  const first = await start(true);
+  const disabled = await start(false);
+  await manager.confirmWalletLogin(first);
+  await manager.confirmWalletLogin(disabled);
+  assert.equal(saves.length, 0);
+  const latest = await start(true);
+  await manager.confirmWalletLogin(latest);
+  await manager.confirmWalletLogin(latest);
+  assert.equal(latest.loginRemembered, true);
+  assert.deepEqual(saves, [{ enabled: true, appAccount: latest.appAccount }]);
+});

@@ -90,7 +90,8 @@ export class WechatRedirect {
           !/^[a-f0-9]{64}$/.test(saved.state) ||
           httpUrl(saved.returnUrl).origin !== url.origin ||
           !Number.isFinite(saved.expires) || saved.expires <= Date.now() ||
-          typeof saved.options?.needQuickPassword !== "boolean") {
+          typeof saved.options?.needQuickPassword !== "boolean" ||
+          (saved.options.rememberLogin !== undefined && typeof saved.options.rememberLogin !== "boolean")) {
         throw new Error("微信登录回调无效或已过期，请重新登录");
       }
       const code = url.searchParams.get("dc_wechat_code") || "";
@@ -186,7 +187,11 @@ export class WechatRedirect {
     const saved: Pending = {
       state, appId: this.appId, wallet: this.login.href, returnUrl: returnUrl.href,
       expires: Date.now() + WECHAT_REDIRECT_TTL,
-      options: { needQuickPassword: options.needQuickPassword !== false, loginMethod: "wechat" },
+      options: {
+        needQuickPassword: options.needQuickPassword !== false,
+        loginMethod: "wechat",
+        ...(options.rememberLogin !== undefined && { rememberLogin: options.rememberLogin }),
+      },
       dappInitiated,
     };
     window.sessionStorage.setItem(this.key, JSON.stringify(saved));
