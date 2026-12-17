@@ -909,8 +909,9 @@ export class DcUtil {
   connectToUserDcPeerCandidates = async (
     account: Uint8Array,
     excludedPeerId?: string,
+    signal?: AbortSignal,
   ): Promise<Client[]> => {
-    const peerAddrs = await this.dcChain.getAccountPeers(account);
+    const peerAddrs = await awaitWithAbort(this.dcChain.getAccountPeers(account), signal);
     if (!peerAddrs || peerAddrs.length === 0 || !this.dcNodeClient?.libp2p) {
       return [];
     }
@@ -921,7 +922,7 @@ export class DcUtil {
     const clients: Client[] = [];
     for (const peerId of candidates) {
       try {
-        const nodeAddr = await this._connectPeers([peerId]);
+        const nodeAddr = await this._connectPeers([peerId], signal);
         clients.push(
           new Client(
             this.dcNodeClient.libp2p,
@@ -931,6 +932,7 @@ export class DcUtil {
           ),
         );
       } catch (error) {
+        if (signal?.aborted) throw getAbortError(signal);
         console.warn("connectToUserDcPeerCandidates error", error);
       }
     }

@@ -8,9 +8,10 @@ import { CommentManager } from "../comment/manager";
 import { ChainUtil } from "../../common/chain";
 import { DcUtil } from "../../common/dcutil";
 import { Ed25519PubKey } from "../../common/dc-key/ed25519";
-import { sha256, uint32ToLittleEndianBytes } from "../../util/utils";
+import { getPeerIdString, sha256, uint32ToLittleEndianBytes } from "../../util/utils";
 import { base32 } from "multiformats/bases/base32";
-import { CommentType, Direction } from "../../common/define";
+import type { Client } from "../../common/dcapi";
+import { CommentType, Direction, dc_protocol } from "../../common/define";
 import { DCContext } from "../../../lib/interfaces/DCContext";
 import {
   normalizeThemeAuthPubkey,
@@ -262,6 +263,47 @@ export class KeyValueManager {
     this.dc = dc;
     this.chainUtil = chainUtil;
     this.context = context;
+  }
+
+  // A successful dial does not guarantee that the peer serves the DC protocol.
+  // Only a rejected stream negotiation proves the RPC has not been delivered.
+  private async withDcPeer<T>(
+    primary: Client,
+    owner: Ed25519PubKey,
+    signer: Ed25519PubKey,
+    appId: string,
+    run: (client: KeyValueClient) => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const attempt = async (client: Client) => {
+      signal?.throwIfAborted();
+      if (this.context.publicKey !== signer) throw new Error("登录账号已变化");
+      if (!client.token) {
+        await client.GetToken(appId, signer.string(), this.context.sign, undefined, signal);
+      }
+      signal?.throwIfAborted();
+      if (this.context.publicKey !== signer) throw new Error("登录账号已变化");
+      return run(new KeyValueClient(client, this.context));
+    };
+    try {
+      return await attempt(primary);
+    } catch (error) {
+      if (signal?.aborted || !(error instanceof Error) ||
+          error.name !== "UnsupportedProtocolError" ||
+          error.message !== `Protocol selection failed - could not negotiate ${dc_protocol}`) {
+        throw error;
+      }
+      const peerId = getPeerIdString(primary.peerAddr);
+      console.warn("[KeyValue] DC 协议协商失败", { peerId, protocol: dc_protocol });
+      if (!peerId || this.context.publicKey !== signer) throw error;
+      const peers = await this.dc.connectToUserDcPeerCandidates(owner.raw, peerId, signal);
+      const alternate = peers.find(peer => {
+        const id = getPeerIdString(peer.peerAddr);
+        return id && id !== peerId;
+      });
+      if (!alternate) throw error;
+      return attempt(alternate);
+    }
   }
 
   // 创建Key-Value存储
@@ -745,9 +787,6 @@ export class KeyValueManager {
     if (client.peerAddr === null) {
       return [null, null, new Error("ErrConnectToAccountPeersFail")];
     }
-    if (client.token == "") {
-      await client.GetToken(appId, this.context.publicKey.string(), this.context.sign);
-    }
     let content = `${key}:${value}`;
     if (indexs != "") {
       content = `$$i_start$$${indexs}$$i_end$$${content}`;
@@ -781,20 +820,12 @@ export class KeyValueManager {
       ...typeValue,
     ]);
     const signature = await this.context.sign(preSign);
-    const keyValueClient = new KeyValueClient(client, this.context);
     try {
-      const [resFlag,resTimestamp] = await keyValueClient.setKeyValue(
-        theme,
-        appId,
-        themeAuthor,
-        blockHeight,
-        userPubkeyStr,
-        contentCidBase32,
-        content,
-        contentSize,
-        CommentType.KeyValue,
-        signature,
-        vaccount
+      const [resFlag, resTimestamp] = await this.withDcPeer(client, userPubkey, userPubkey, appId, kv =>
+        kv.setKeyValue(
+          theme, appId, themeAuthor, blockHeight, userPubkeyStr, contentCidBase32,
+          content, contentSize, CommentType.KeyValue, signature, vaccount,
+        ),
       );
 
       if (resFlag !== 0) {
@@ -806,6 +837,33 @@ export class KeyValueManager {
     }
   }
 
+  private async readTheme(
+    appId: string,
+    themeAuthor: string,
+    theme: string,
+    read: (client: KeyValueClient, name: string) => Promise<Uint8Array | null>,
+    signal?: AbortSignal,
+  ): Promise<[string | null, Error | null]> {
+    const signer = this.context.publicKey;
+    if (!signer) return [null, Errors.ErrPublicKeyIsNull];
+    try {
+      signal?.throwIfAborted();
+      const ownTheme = themeAuthor === signer.string();
+      const owner = ownTheme ? signer : Ed25519PubKey.edPubkeyFromStr(themeAuthor);
+      const client = ownTheme
+        ? this.context.AccountBackupDc.client
+        : await this.dc.connectToUserDcPeer(owner.raw, signal);
+      if (!client?.peerAddr) return [null, Errors.ErrNoDcPeerConnected];
+      const name = theme.startsWith("keyvalue_") ? theme : "keyvalue_" + theme;
+      const result = await this.withDcPeer(client, owner, signer, appId, kv => read(kv, name), signal);
+      if (this.context.publicKey !== signer) throw new Error("登录账号已变化");
+      signal?.throwIfAborted();
+      return [result == null ? null : new TextDecoder().decode(result), null];
+    } catch (error) {
+      return [null, error instanceof Error ? error : new Error(String(error))];
+    }
+  }
+
   async getValueWithKey(
     appId: string,
     themeAuthor: string,
@@ -814,53 +872,9 @@ export class KeyValueManager {
     key: string,
     vaccount?: string
   ): Promise<[string | null, Error | null]> {
-    if(!this.context.publicKey){
-      return [null, Errors.ErrPublicKeyIsNull];
-    }
-    if (!theme.startsWith("keyvalue_")) {
-      theme = "keyvalue_" + theme;
-    }
-    let client = this.context.AccountBackupDc.client || null;
-    if (themeAuthor != this.context.publicKey.string()) {
-      //查询他人主题评论
-      const authorPublicKey: Ed25519PubKey =
-        Ed25519PubKey.edPubkeyFromStr(themeAuthor);
-      client = await this.dc.connectToUserDcPeer(authorPublicKey.raw);
-      if (!client) {
-        return [null, Errors.ErrNoDcPeerConnected];
-      }
-    }
-    if (client === null) {
-      return [null, new Error("ErrConnectToAccountPeersFail")];
-    }
-
-    if (client.peerAddr === null) {
-      return [null, new Error("ErrConnectToAccountPeersFail")];
-    }
-    if (client.token == "") {
-      await client.GetToken(appId, this.context.publicKey.string(), this.context.sign);
-    }
-
-    const keyValueClient = new KeyValueClient(client, this.context);
-    try {
-      const res = await keyValueClient.getValueWithKey(
-        theme,
-        appId,
-        themeAuthor,
-        writerPubkey,
-        key,
-        vaccount
-      );
-
-      if (res == null) {
-        // key 不存在/无值属正常场景，返回 [null, null] 由上层做兜底，勿当作错误
-        return [null, null];
-      }
-      const keyValue = new TextDecoder().decode(res);
-      return [keyValue, null];
-    } catch (error: any) {
-      return [null, error];
-    }
+    return this.readTheme(appId, themeAuthor, theme, (kv, name) =>
+      kv.getValueWithKey(name, appId, themeAuthor, writerPubkey, key, vaccount),
+    );
   }
 
   async getValuesWithKeys(
@@ -871,53 +885,9 @@ export class KeyValueManager {
     keys: string,
     vaccount?: string
   ): Promise<[string | null, Error | null]> {
-    if(!this.context.publicKey){
-      return [null, Errors.ErrPublicKeyIsNull];
-    }
-    if (!theme.startsWith("keyvalue_")) {
-      theme = "keyvalue_" + theme;
-    }
-    let client = this.context.AccountBackupDc.client || null;
-    if (themeAuthor != this.context.publicKey.string()) {
-      //查询他人主题评论
-      const authorPublicKey: Ed25519PubKey =
-        Ed25519PubKey.edPubkeyFromStr(themeAuthor);
-      client = await this.dc.connectToUserDcPeer(authorPublicKey.raw);
-      if (!client) {
-        return [null, Errors.ErrNoDcPeerConnected];
-      }
-    }
-    if (client === null) {
-      return [null, new Error("ErrConnectToAccountPeersFail")];
-    }
-
-    if (client.peerAddr === null) {
-      return [null, new Error("ErrConnectToAccountPeersFail")];
-    }
-    if (client.token == "") {
-      await client.GetToken(appId, this.context.publicKey.string(), this.context.sign);
-    }
-
-    const keyValueClient = new KeyValueClient(client, this.context);
-    try {
-      const res = await keyValueClient.getValuesWithKeys(
-        theme,
-        appId,
-        themeAuthor,
-        writerPubkey,
-        keys,
-        vaccount
-      );
-
-      if (res == null) {
-        // keys 全部不存在/无值属正常场景，返回 [null, null] 由上层做兜底，勿当作错误
-        return [null, null];
-      }
-      const keyValues = new TextDecoder().decode(res);
-      return [keyValues, null];
-    } catch (error: any) {
-      return [null, error];
-    }
+    return this.readTheme(appId, themeAuthor, theme, (kv, name) =>
+      kv.getValuesWithKeys(name, appId, themeAuthor, writerPubkey, keys, vaccount),
+    );
   }
 
   async getWithIndex(
@@ -933,79 +903,12 @@ export class KeyValueManager {
     vaccount?: string,
     signal?: AbortSignal,
   ): Promise<[string | null, Error | null]> {
-    if (signal?.aborted) {
-      const reason = signal.reason;
-      return [
-        null,
-        reason instanceof Error ? reason : new Error("Operation aborted"),
-      ];
-    }
-    if(!this.context.publicKey){
-      return [null, Errors.ErrPublicKeyIsNull];
-    }
-    if (!theme.startsWith("keyvalue_")) {
-      theme = "keyvalue_" + theme;
-    }
-    let client = this.context.AccountBackupDc.client || null;
-    if (themeAuthor != this.context.publicKey.string()) {
-      //查询他人主题评论
-      const authorPublicKey: Ed25519PubKey =
-        Ed25519PubKey.edPubkeyFromStr(themeAuthor);
-      client = await this.dc.connectToUserDcPeer(authorPublicKey.raw, signal);
-      if (!client) {
-        return [null, Errors.ErrNoDcPeerConnected];
-      }
-      //获取token
-      await client.GetToken(
-        appId,
-        this.context.publicKey.string(),
-        this.context.sign,
-        undefined,
-        signal,
-      );
-    }
-    if (client === null) {
-      return [null, new Error("ErrConnectToAccountPeersFail")];
-    }
-
-    if (client.peerAddr === null) {
-      return [null, new Error("ErrConnectToAccountPeersFail")];
-    }
-    if (client.token == "") {
-      await client.GetToken(
-        appId,
-        this.context.publicKey.string(),
-        this.context.sign,
-        undefined,
-        signal,
-      );
-    }
-
-    const keyValueClient = new KeyValueClient(client, this.context);
-    try {
-      const res = await keyValueClient.getValuesWithIndex(
-        appId,
-        themeAuthor,
-        theme,
-        indexKey,
-        indexValue,
-        seekKey,
-        direction,
-        offset,
-        limit,
-        vaccount,
-        signal,
-      );
-
-      if (res == null) {
-        // 索引查询无匹配结果属正常场景，返回 [null, null] 由上层转为空列表，勿当作错误
-        return [null, null];
-      }
-      const keyValues = new TextDecoder().decode(res);
-      return [keyValues, null];
-    } catch (error: any) {
-      return [null, error];
-    }
+    return this.readTheme(appId, themeAuthor, theme, (kv, name) =>
+      kv.getValuesWithIndex(
+        appId, themeAuthor, name, indexKey, indexValue, seekKey, direction,
+        offset, limit, vaccount, signal,
+      ), signal,
+    );
   }
 
   async getAuthListUserCount(

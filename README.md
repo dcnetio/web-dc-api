@@ -1406,6 +1406,8 @@ const checkoutUrl = pay.buildHostedCheckoutUrl({
 window.location.assign(checkoutUrl);
 ```
 
+托管收银台链接默认携带当前应用的 `appInfo.appId`。跨应用支付时，在 `createPayOrder` 和 `buildHostedCheckoutUrl` 中传入相同的 `dappid`。
+
 支付能力包括：
 
 - 套餐读取：买家使用 `listRenewPackages`；推荐人查看自己按等级可推广的套餐使用 `listPromotablePackages`；单套餐与续期信息使用 `getPackageInfo`、`getRenewalDays`。
