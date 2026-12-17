@@ -57,6 +57,8 @@ export interface APPInfo {
 
 /** 本次钱包登录的选项；省略时使用默认值，不继承上一次调用。 */
 export interface WalletLoginOptions {
+  /** 应用需要有效的 EVM 地址时，拒绝恢复缺少地址的旧会话。 */
+  requireEvmAddress?: boolean;
   /** 微信和短信登录始终跳过快捷密码，密码登录默认开启。 */
   needQuickPassword?: boolean;
   /** 默认记住登录，与快捷密码独立。传 false 只保留当前页面会话。 */

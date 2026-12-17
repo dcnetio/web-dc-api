@@ -9,6 +9,7 @@ import { createLogger } from "../util/logger";
 import { getPeerIdString, isBase32, sleep } from "../util/utils";
 import { Ed25519PrivKey, Ed25519PubKey } from "../common/dc-key/ed25519";
 import { Errors } from "../common/error";
+import { loginWalletAddress } from "../common/wallet-address";
 import {
   dc_protocol,
   isIframeOpen,
@@ -85,6 +86,17 @@ export class AuthModule implements DCModule, IAuthOperations {
     this.initialized = false;
   }
 
+  private prepareWalletLogin(account: Account, options: WalletLoginOptions): void {
+    const address = loginWalletAddress(account);
+    if (options.requireEvmAddress && !address) throw Errors.INVALID_WALLET_ADDRESS;
+    // Discard conflicting metadata without removing unrelated login options.
+    if (account.nftAccount && account.accountInfo &&
+        (account.accountInfo.nftAccount !== account.nftAccount || !address)) {
+      delete account.accountInfo;
+    }
+    account.ethAccount = address;
+  }
+
   /**
    * 账户登录
    * @returns 是否登录成功
@@ -102,15 +114,14 @@ export class AuthModule implements DCModule, IAuthOperations {
       }
       const data = await this.walletManager.openConnect(accountInfo, options);
       connected = data;
+      this.prepareWalletLogin(data, options);
       const publicKey = new Ed25519PubKey(data.appAccount);
       const storageStatus = await this.checkStorageLogin(publicKey.toString());
       if (storageStatus === "grace") this.context.dbThreadId = "";
       // 登录成功，清空临时私钥
       this.context.privateKey = null;
       // 如果有返回则保存到context中
-      if (data && data.accountInfo && data.accountInfo.nftAccount) {
-        this.context.accountInfo = data.accountInfo;
-      }
+      this.context.accountInfo = data.accountInfo ?? {} as AccountInfo;
 
       this.context.publicKey = publicKey;
       data.account = publicKey.string();
@@ -142,6 +153,7 @@ export class AuthModule implements DCModule, IAuthOperations {
       }
       const account: Account = await this.walletManager.getLoginInfo(options); // getLoginInfo 返回登录信息{nftAccount, appAccount, ethAccount}
       connected = account;
+      this.prepareWalletLogin(account, options);
       const publicKey = new Ed25519PubKey(account.appAccount);
       const storageStatus = await this.checkStorageLogin(publicKey.toString());
       if (storageStatus === "grace") this.context.dbThreadId = "";
@@ -150,6 +162,7 @@ export class AuthModule implements DCModule, IAuthOperations {
 
       this.context.publicKey = publicKey;
       account.account = publicKey.string();
+      this.context.accountInfo = account.accountInfo ?? {} as AccountInfo;
       this.context.ethAddress = account.ethAccount;
       // 获取用户token
       await this.getUserToken(publicKey.string());

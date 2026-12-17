@@ -15,6 +15,13 @@ const subscriptionCode = ts.transpileModule(readFileSync(new URL('../../lib/comm
 const subscriptionExports = {};
 new Function('exports', subscriptionCode)(subscriptionExports);
 
+const walletExports = {};
+for (const file of ['wallet-address', 'error']) {
+  const src = readFileSync(new URL(`../../lib/common/${file}.ts`, import.meta.url), 'utf8');
+  const js = ts.transpileModule(src, { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS } }).outputText;
+  new Function('exports', js)(walletExports);
+}
+
 function setup(failure) {
   const state = { resources: [], warnings: [], maintenance: 0, expireNumber: 100, blockHeight: 100, tokens: 0, registrations: 0, renewals: 0 };
   const publicKey = { raw: new Uint8Array([1]), string: () => 'app-public', toString: () => '01' };
@@ -23,6 +30,7 @@ function setup(failure) {
   const failureError = new Error(failure === 'space' ? 'no userdata in peer' : `${failure} failed`);
   const dependencies = {
     ...subscriptionExports,
+    ...walletExports,
     CoreModuleName: { AUTH: 'auth' },
     Ed25519PubKey: class {
       constructor() { return publicKey; }
@@ -282,3 +290,44 @@ test('explicit opt-out skips DApp account cache even with password login', async
   assert.equal(state.savedReads || 0, 0);
   assert.equal(state.savedWrites || 0, 0);
 });
+
+for (const method of ['getLoginInfo', 'accountLoginWithWallet']) {
+  const address = '0x' + 'aB'.repeat(20);
+  const testLogin = async (data) => {
+    const state = setup();
+    const { auth } = state;
+    auth.context.ethAddress = '0x' + 'ff'.repeat(20);
+    auth.context.accountInfo = { nftAccount: 'other', account: auth.context.ethAddress };
+    auth.walletManager.openConnect = auth.walletManager.getLoginInfo = async () => ({
+      appAccount: new Uint8Array([1]), nftAccount: 'current', ...data,
+    });
+    const [user, error] = await auth[method]({ requireEvmAddress: true });
+    return { state, user, error };
+  };
+  test(method + ' repairs the address only from this login', async () => {
+    for (const data of [
+      { ethAccount: ' ' + address.slice(2) + ' ' },
+      { ethAccount: address },
+      { accountInfo: { nftAccount: 'current', account: address } },
+    ]) {
+      const { state, user, error } = await testLogin(data);
+      assert.ifError(error);
+      assert.equal(user.ethAccount, address);
+      assert.equal(state.auth.context.ethAddress, address);
+      assert.equal(state.tokens, 1);
+    }
+  });
+  test(method + ' rejects incomplete or conflicting wallet sessions before issuing tokens', async () => {
+    for (const data of [
+      {}, { ethAccount: '0x12' }, { ethAccount: '0x' + '0'.repeat(40) },
+      { accountInfo: { nftAccount: 'other', account: address } },
+      { ethAccount: address, accountInfo: { nftAccount: 'current', account: '0x' + '22'.repeat(20) } },
+    ]) {
+      const { state, user, error } = await testLogin(data);
+      assert.equal(user, null);
+      assert.equal(error.code, 'INVALID_WALLET_ADDRESS');
+      assert.equal(state.tokens, 0);
+      assert.equal(state.auth.context.publicKey, undefined);
+    }
+  });
+}

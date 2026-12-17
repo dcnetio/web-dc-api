@@ -6,6 +6,8 @@ import { IFileOperations } from './file-interface';
 export interface IUtilOperations {
     createSymmetricKey(): SymmetricKey;
     createThreadKey(): ThreadKey;
+    /** 仅在链上查不到记录时注册，已存在则拒绝更新。 */
+    registerAppId(appId: string): Promise<[boolean | null, Error | null]>;
     /**
      * 设置应用信息,发布应用时调用  
      * @param appId string 应用ID

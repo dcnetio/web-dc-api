@@ -3,6 +3,7 @@
  */
 
 import { Multiaddr, multiaddr } from "@multiformats/multiaddr";
+import { AppError } from "./error";
 import { ApiPromise, WsProvider } from "@polkadot/api";
 
 import { isUser, sha256, hexToAscii, uint8ArrayToHex, hexToUtf8 } from "../util/utils";
@@ -889,8 +890,9 @@ export class ChainUtil {
     const appInfoStr = await (this.dcchainapi?.query as any).dcNode.appsInfo(
       appIdHex
     );
-    if (!appInfoStr || appInfoStr.isEmpty) {
-      throw new Error(`App info for ${appId} not found`);
+    if (!appInfoStr) throw new AppError("APP_LOOKUP_FAILED", "empty app lookup response");
+    if (appInfoStr.isEmpty) {
+      throw new AppError("APP_NOT_FOUND", `App info for ${appId} not found`, 404);
     }
     const appJsonInfo = appInfoStr.toJSON() as any;
     if (!appJsonInfo || typeof appJsonInfo !== "object") {
