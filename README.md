@@ -254,7 +254,7 @@ new DC({
 const [account, error] = await dc.auth.accountLoginWithWallet({
   needQuickPassword: false,
   rememberLogin: autoLoginEnabled,
-  loginMethod: "wechat",
+  // 省略 loginMethod，允许优先解锁上次使用的密码账号。
 });
 ```
 
@@ -262,7 +262,9 @@ const [account, error] = await dc.auth.accountLoginWithWallet({
 | --- | --- | --- |
 | `needQuickPassword` | 密码登录默认开启 | 微信和短信登录始终免快捷密码。 |
 | `rememberLogin` | `true` | 传入 DApp 的自动登录开关。开启时允许钱包保存和恢复应用登录，关闭时只保留当页会话。 |
-| `loginMethod` | 普通手机浏览器为 `"phone"`，其他环境为 `"wechat"` | 可选 `"wechat"`、`"phone"` 或 `"password"`，用户仍可切换。微信/短信只提供应用账号，不提供 EVM 权限。 |
+| `loginMethod` | 优先解锁上次使用的密码账号，否则普通手机浏览器为 `"phone"`，其他环境为 `"wechat"` | 可选 `"wechat"`、`"phone"` 或 `"password"`，用户仍可切换。微信/短信只提供应用账号，不提供 EVM 权限。 |
+
+SDK 按钱包来源和应用 ID 在 DApp 本地记录上次是否使用密码登录。退出或关闭自动登录后，该标记仍可让微信 H5 跳过登录方式选择框。钱包会检查本地账号并要求解锁。改用微信或短信成功后清除标记。明确指定 `loginMethod` 时优先使用指定入口。要求重新输入账号密码时，同时传入 `loginMethod: "password"` 和 `needQuickPassword: false`。
 
 手动登录、微信回跳和启动恢复都应传入相同的 `rememberLogin` 设置。登录后可调用 `await dc.auth.setRememberLogin(enabled)` 立即保存或移除当前应用的凭据。关闭后当前页面仍能签名。`await dc.exit()` 同时清除当前登录和已保存的记录。省略 `rememberLogin` 时默认记住登录，即使设置了 `needQuickPassword: false` 也会保存。用户关闭自动登录后，DApp 应持续传入 `rememberLogin: false`。
 

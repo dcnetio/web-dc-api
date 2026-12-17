@@ -101,6 +101,23 @@ export class WalletManager {
       : "wechat";
   }
 
+  // 仅用于选择入口，退出会话后仍需由钱包验证本地凭据。
+  private passwordLoginFallback?: { key: string; enabled: boolean };
+
+  private get passwordLoginKey(): string {
+    return "dc_wallet_password_" + JSON.stringify([walletOrigin, this.context.appInfo.appId]);
+  }
+
+  private lastLoginWasPassword(): boolean {
+    const key = this.passwordLoginKey;
+    if (this.passwordLoginFallback?.key === key) return this.passwordLoginFallback.enabled;
+    try {
+      return localStorage.getItem(key) === "1";
+    } catch {
+      return false;
+    }
+  }
+
   // 登录方式与快捷密码策略归一化：
   // 微信登录（公众号网页授权 / 小程序 web-view / 桌面扫码）和手机号验证码登录，本身
   // 都已经包含一次强验证（微信授权 / 短信验证码），再要求设置或校验本地快捷密码属于
@@ -109,10 +126,15 @@ export class WalletManager {
     // 回跳沿用发起授权时的方式。任一端明确关闭自动登录都不得保存。
     const rememberLogin = options.rememberLogin !== false && pending?.rememberLogin !== false;
     if (pending) options = { ...options, ...pending };
+    // 未指定时保留空值，直到生成 URL / 连接消息时再填浏览器默认入口。
+    // 这样钱包能区分默认入口与调用方明确选择的微信或手机号。
+    if (!pending && !options.loginMethod && this.lastLoginWasPassword()) {
+      return { ...options, loginMethod: "password", needQuickPassword: true, rememberLogin };
+    }
     const loginMethod =
       options.loginMethod === "phone" || options.loginMethod === "password" || options.loginMethod === "wechat"
         ? options.loginMethod
-        : this.defaultLoginMethod();
+        : undefined;
     return {
       ...options,
       loginMethod,
@@ -127,6 +149,9 @@ export class WalletManager {
     pageUrl.searchParams.set("appId", this.context.appInfo.appId);
     pageUrl.searchParams.set("loginMethod", options.loginMethod || this.defaultLoginMethod());
     pageUrl.searchParams.set("needQuickPassword", String(options.needQuickPassword !== false));
+    if (options.loginMethod === "phone" || options.loginMethod === "wechat") {
+      pageUrl.searchParams.set("method", options.loginMethod);
+    }
     if (callback) {
       if (callback.ticket) pageUrl.searchParams.set("wechatHandoff", "1");
       else pageUrl.searchParams.set("code", callback.code);
@@ -613,7 +638,7 @@ export class WalletManager {
     callback?: WechatAuthorizationCallback,
   ): Promise<Account> {
     try {
-      if (!callback && options.loginMethod === "wechat" && this.isWechatH5()) {
+      if (!callback && (options.loginMethod || this.defaultLoginMethod()) === "wechat" && this.isWechatH5()) {
         const choice = await showWechatLogin(this.context.appInfo, () => {
           if (this.wechatRedirect.hasDeparted()) throw new WalletError("微信授权正在跳转，请稍候");
           try {
@@ -756,6 +781,20 @@ export class WalletManager {
   }
 
   async confirmWalletLogin(account: Account): Promise<void> {
+    // 自动恢复没有 accountInfo。验签后的密码账号带 EVM 地址，短信和微信返回空串。
+    // 旧桥若省略此字段，保留原选择。
+    if (typeof account.ethAccount === "string") {
+      const key = this.passwordLoginKey;
+      const enabled = !!account.ethAccount;
+      try {
+        if (enabled) localStorage.setItem(key, "1");
+        else localStorage.removeItem(key);
+        this.passwordLoginFallback = undefined;
+      } catch {
+        // 禁止持久化的 WebView 在本页面退出后也可优先打开钱包。
+        this.passwordLoginFallback = { key, enabled };
+      }
+    }
     if (this.pendingRememberLogin !== account) return;
     this.pendingRememberLogin = null;
     if (account.loginRemembered) return;
