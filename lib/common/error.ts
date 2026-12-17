@@ -21,6 +21,8 @@ export const Errors = {
   USER_NOT_BIND_TO_PEER: new AppError('USER_NOT_BIND_TO_PEER', 'user not bind to this peer'),
   
   NO_USER_INFO: new AppError("NO_USER_INFO", "no user info found"),
+  INVALID_WALLET_ADDRESS: new AppError("INVALID_WALLET_ADDRESS", "invalid or missing wallet address"),
+  APP_ID_EXISTS: new AppError("APP_ID_EXISTS", "app id already exists"),
   NO_DC_PEER_CONNECTED: new AppError("NO_DC_PEER_CONNECTED", "no dc peer connected"),
   FAIL_TO_GET_BLOCKHEIGHT: new AppError("FAIL_TO_GET_BLOCKHEIGHT", "fail to get blockheight"),
   FAIL_TO_GET_TOKEN: new AppError("FAIL_TO_GET_TOKEN", "fail to get token"),

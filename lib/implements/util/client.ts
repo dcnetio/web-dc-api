@@ -1,12 +1,8 @@
-import type { Multiaddr } from "@multiformats/multiaddr";
 import type { Client } from "../../common/dcapi";
 import { Libp2pGrpcClient } from "grpc-libp2p-client";
 import { dcnet } from "../../proto/dcnet_proto";
 import { DCContext } from "../../../lib/interfaces/DCContext";
-import { uint32ToLittleEndianBytes } from "../../util/utils";
 import { Errors } from "../../common/error";
-import { Ed25519PrivKey, Ed25519PubKey } from "../../common/dc-key/ed25519";
-import { KeyManager } from "../../common/dc-key/keyManager";
 
 export class UtilClient {
   client: Client;
@@ -17,15 +13,6 @@ export class UtilClient {
     this.context = context;
   }
 
-  /**
-   * 设置应用信息
-   * @param context DCContext 上下文对象
-   * @param threadId 数据库ID
-   * @param rk 读取密钥,主要用来加解密真正的数据
-   * @param sk 服务密钥,主要用来处理传输过程加解密
-   * @param remark 备注信息
-   * @returns Promise resolving when operation completes
-   */
   async setAppInfo(
     appId: Uint8Array,
     owner: Uint8Array,
@@ -39,66 +26,51 @@ export class UtilClient {
     if (this.client.p2pNode == null) {
       throw new Error("p2pNode is null");
     }
+    const { publicKey, ethAddress, userInfo } = this.context;
+    if (!publicKey) throw Errors.NO_USER_INFO;
+    const hostAppId = this.context.appInfo.appId;
+    const assertSession = () => {
+      if (this.context.publicKey !== publicKey || this.context.ethAddress !== ethAddress ||
+          this.context.userInfo !== userInfo || this.context.appInfo.appId !== hostAppId ||
+          this.context.connectedDc.client !== this.client) {
+        throw Errors.NO_USER_INFO;
+      }
+    };
+    assertSession();
+
+    const message = new dcnet.pb.SetAppInfoRequest();
+    message.appId = appId;
+    message.ownerAccount = owner;
+    message.rewardAccount = rewarder;
+    message.domain = domain;
+    message.blockheight = blockHeight;
+    message.peerid = new TextEncoder().encode(peerId);
+    message.fid = new TextEncoder().encode(fid);
+    message.signature = signature;
+    const bytes = dcnet.pb.SetAppInfoRequest.encode(message).finish();
+    const send = (token: string) => new Libp2pGrpcClient(
+      this.client.p2pNode, this.client.peerAddr, token, this.client.protocol,
+    ).unaryCall("/dcnet.pb.Service/SetAppInfo", bytes, 30000);
+
+    const sentToken = this.client.token;
     try {
-      // Create gRPC client
-      const grpcClient = new Libp2pGrpcClient(
-        this.client.p2pNode,
-        this.client.peerAddr,
-        this.client.token,
-        this.client.protocol
-      );
-
-      // Create request message
-      const message = new dcnet.pb.SetAppInfoRequest();
-      message.appId = appId;
-      message.ownerAccount = owner;
-      message.rewardAccount = rewarder;
-      message.domain = domain;
-      message.blockheight = blockHeight;
-      message.peerid = new TextEncoder().encode(peerId);
-      message.fid = new TextEncoder().encode(fid);
-      message.signature = signature;
-
-      const messageBytes = dcnet.pb.SetAppInfoRequest.encode(message).finish();
-
-      try {
-        // Make RPC call
-        await grpcClient.unaryCall(
-          "/dcnet.pb.Service/SetAppInfo",
-          messageBytes,
-          30000
-        );
-        return;
-      } catch (error) {
-        if (error instanceof Error && error.message.indexOf(Errors.INVALID_TOKEN.message) != -1) {
-          // try to get token
-          const token = await this.client.GetToken(
-            this.context.appInfo.appId || "",
-            this.context.getPublicKey().string(),
-            (payload: Uint8Array): Promise<Uint8Array> => {
-              return this.context.sign(payload);
-            }
-          );
-          if (!token) {
-            throw new Error(Errors.INVALID_TOKEN.message);
-          }
-          const grpcClient = new Libp2pGrpcClient(
-            this.client.p2pNode,
-            this.client.peerAddr,
-            this.client.token,
-            this.client.protocol
-          );
-          await grpcClient.unaryCall(
-            "/dcnet.pb.Service/SetAppInfo",
-            messageBytes,
-            30000
-          );
-          return;
-        }
+      await send(sentToken);
+    } catch (error) {
+      // 节点在写入前校验令牌。只有明确拒绝令牌时才重试，超时不能重放。
+      if (!(error instanceof Error) || error.message.trim() !== Errors.INVALID_TOKEN.message) {
         throw error;
       }
-    } catch (error) {
-      throw error;
+      assertSession();
+      // GetToken 会命中旧缓存。其他请求已开始刷新时，共用它的新令牌。
+      if (this.client.token === sentToken) await this.client.ClearToken();
+      assertSession();
+      const token = await this.client.GetToken(hostAppId, publicKey.string(), async payload => {
+        assertSession();
+        return this.context.sign(payload);
+      });
+      assertSession();
+      if (!token || token === sentToken || token !== this.client.token) throw Errors.INVALID_TOKEN;
+      await send(token);
     }
   }
 }

@@ -214,13 +214,16 @@ if (err || !accountInfo) throw err || new Error('钱包登录失败');
 
 ### 3.2 `getLoginInfo`
 
-用途：获取当前登录态。  
-场景：页面刷新后的会话恢复。
+`dc.init()` 已自动处理当前应用的微信回跳，成功后可直接读取 `dc.userInfo`。初始化后调用一次 `getLoginInfo()` 可取得该结果，普通访问时则尝试恢复已保存的会话。首次访问或本地没有 threadID 时也要调用。DApp 无需解析微信回跳参数。
 
 ```ts
 const [loginInfo, infoErr] = await dc.auth.getLoginInfo();
-if (infoErr) console.error(infoErr.message);
+if (!infoErr && loginInfo?.nftAccount) {
+  await onLoginSuccess(loginInfo); // 与手动登录共用账户状态更新和数据库初始化逻辑
+}
 ```
+
+应用有自动登录开关时，传入 `{ rememberLogin: autoLoginEnabled }`。传 `false` 仍可完成本次微信授权，同时禁用缓存恢复与持久化。等待返回后再决定是否展示登录页。
 
 ### 3.3 `sign` / `decrypt`
 

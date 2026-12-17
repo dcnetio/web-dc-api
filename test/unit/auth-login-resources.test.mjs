@@ -15,6 +15,13 @@ const subscriptionCode = ts.transpileModule(readFileSync(new URL('../../lib/comm
 const subscriptionExports = {};
 new Function('exports', subscriptionCode)(subscriptionExports);
 
+const walletExports = {};
+for (const file of ['wallet-address', 'error']) {
+  const src = readFileSync(new URL(`../../lib/common/${file}.ts`, import.meta.url), 'utf8');
+  const js = ts.transpileModule(src, { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS } }).outputText;
+  new Function('exports', js)(walletExports);
+}
+
 function setup(failure) {
   const state = { resources: [], warnings: [], maintenance: 0, expireNumber: 100, blockHeight: 100, tokens: 0, registrations: 0, renewals: 0 };
   const publicKey = { raw: new Uint8Array([1]), string: () => 'app-public', toString: () => '01' };
@@ -23,6 +30,7 @@ function setup(failure) {
   const failureError = new Error(failure === 'space' ? 'no userdata in peer' : `${failure} failed`);
   const dependencies = {
     ...subscriptionExports,
+    ...walletExports,
     CoreModuleName: { AUTH: 'auth' },
     Ed25519PubKey: class {
       constructor() { return publicKey; }
@@ -101,6 +109,51 @@ const logins = {
   wallet: auth => auth.accountLoginWithWallet(),
   restore: auth => auth.getLoginInfo(),
 };
+
+test('getLoginInfo completes a fresh WeChat login once, including the account profile', async () => {
+  const state = setup();
+  const { auth } = state;
+  const profile = { nftAccount: 'wechat-user' };
+  let calls = 0;
+  auth.walletManager.getLoginInfo = async options => {
+    calls++;
+    assert.equal(options.rememberLogin, false);
+    return { accountInfo: profile, nftAccount: profile.nftAccount, appAccount: new Uint8Array([1]), ethAccount: '' };
+  };
+  const restore = () => auth.getLoginInfo({ rememberLogin: false });
+  const [first, second] = await Promise.all([restore(), restore()]);
+  assert.equal(first[1], null);
+  assert.equal(calls, 1);
+  assert.equal(first[0], second[0]);
+  assert.equal(auth.context.accountInfo, profile);
+  assert.equal(auth.context.userInfo, first[0]);
+  assert.equal(state.tokens, 1);
+  assert.equal(state.maintenance, 1);
+  assert.equal(state.savedWrites || 0, 0);
+});
+
+test('concurrent getLoginInfo calls share a callback error and allow a later retry', async () => {
+  const { auth } = setup();
+  const failure = new Error('WeChat authorization incomplete');
+  let calls = 0;
+  auth.walletManager.getLoginInfo = async () => {
+    if (++calls === 1) throw failure;
+    return { nftAccount: 'cached', appAccount: new Uint8Array([1]) };
+  };
+  const results = await Promise.all([auth.getLoginInfo(), auth.getLoginInfo()]);
+  assert.deepEqual(results, [[null, failure], [null, failure]]);
+  assert.equal(auth.context.userInfo, undefined);
+  assert.equal((await auth.getLoginInfo())[0].nftAccount, 'cached');
+  assert.equal(calls, 2);
+});
+
+test('getLoginInfo never shares a remembered login with a concurrent opt-out', async () => {
+  const { auth } = setup();
+  const [restore, disabled] = await Promise.all([auth.getLoginInfo(), auth.getLoginInfo({ rememberLogin: false })]);
+  assert.equal(restore[1], null);
+  assert.equal(disabled[0], null);
+  assert.ok(disabled[1]);
+});
 
 test('resumed OAuth policy also disables DApp-side account cache reads and writes', async () => {
   const state = setup();
@@ -283,6 +336,46 @@ test('explicit opt-out skips DApp account cache even with password login', async
   assert.equal(state.savedWrites || 0, 0);
 });
 
+for (const method of ['getLoginInfo', 'accountLoginWithWallet']) {
+  const address = '0x' + 'aB'.repeat(20);
+  const testLogin = async (data) => {
+    const state = setup();
+    const { auth } = state;
+    auth.context.ethAddress = '0x' + 'ff'.repeat(20);
+    auth.context.accountInfo = { nftAccount: 'other', account: auth.context.ethAddress };
+    auth.walletManager.openConnect = auth.walletManager.getLoginInfo = async () => ({
+      appAccount: new Uint8Array([1]), nftAccount: 'current', ...data,
+    });
+    const [user, error] = await auth[method]({ requireEvmAddress: true });
+    return { state, user, error };
+  };
+  test(method + ' repairs the address only from this login', async () => {
+    for (const data of [
+      { ethAccount: ' ' + address.slice(2) + ' ' },
+      { ethAccount: address },
+      { accountInfo: { nftAccount: 'current', account: address } },
+    ]) {
+      const { state, user, error } = await testLogin(data);
+      assert.ifError(error);
+      assert.equal(user.ethAccount, address);
+      assert.equal(state.auth.context.ethAddress, address);
+      assert.equal(state.tokens, 1);
+    }
+  });
+  test(method + ' rejects incomplete or conflicting wallet sessions before issuing tokens', async () => {
+    for (const data of [
+      {}, { ethAccount: '0x12' }, { ethAccount: '0x' + '0'.repeat(40) },
+      { accountInfo: { nftAccount: 'other', account: address } },
+      { ethAccount: address, accountInfo: { nftAccount: 'current', account: '0x' + '22'.repeat(20) } },
+    ]) {
+      const { state, user, error } = await testLogin(data);
+      assert.equal(user, null);
+      assert.equal(error.code, 'INVALID_WALLET_ADDRESS');
+      assert.equal(state.tokens, 0);
+      assert.equal(state.auth.context.publicKey, undefined);
+    }
+  });
+}
 test('wallet password preference cannot turn the DApp account cache back on', async () => {
   const state = setup();
   state.iframe = true;
@@ -297,3 +390,143 @@ test('wallet password preference cannot turn the DApp account cache back on', as
   assert.equal(state.savedReads || 0, 0);
   assert.equal(state.savedWrites || 0, 0);
 });
+
+// Run DC.init with the real AuthModule and stub only the network and wallet boundary.
+const dcFile = new URL('../../lib/dc.ts', import.meta.url);
+const dcSource = ts.createSourceFile(dcFile.pathname, readFileSync(dcFile, 'utf8'), ts.ScriptTarget.Latest, true);
+const dcClass = dcSource.statements.find(s => ts.isClassDeclaration(s) && s.name?.text === 'DC');
+const initMethods = dcClass.members.filter(member =>
+  ['init', 'initializeDC', 'exit'].includes(member.name?.getText(dcSource))
+).map(member => member.getText(dcSource));
+const initCode = ts.transpileModule('class DC {' + initMethods.join('\n') + '}', {
+  compilerOptions: { target: ts.ScriptTarget.ES2020 },
+}).outputText;
+
+function setupInit(callback = true, failure) {
+  const state = setup(failure);
+  const { auth } = state;
+  const DC = new Function('logger', 'DCGrpcServer', 'dc_protocol', 'Ed25519PrivKey', 'isIframeOpen',
+    initCode + '; return DC;')(
+    { info() {}, warn() {}, error() {} }, class { start() {} }, 'test',
+    { fromSeed: () => ({ publicKey: 'guest' }) }, () => false,
+  );
+  const dc = Object.assign(new DC(), auth.context, {
+    auth,
+    moduleSystem: { initializeAll: async () => true },
+    newDcClient: async () => ({}),
+  });
+  auth.context = dc;
+  dc.dcChain.create = async () => true;
+  dc.dcutil._createHeliaNode = async () => ({ libp2p: { dial: async () => {} } });
+  dc.dcutil.getDefaultDcNodeAddr = async () => 'peer';
+  let pending = callback;
+  const restore = auth.walletManager.getLoginInfo;
+  state.lookups = 0;
+  auth.walletManager.hasWechatCallback = () => pending;
+  auth.walletManager.exitLogin = async () => {};
+  auth.walletManager.getLoginInfo = async options => {
+    state.lookups++;
+    pending = false;
+    return restore(options);
+  };
+  return { dc, auth, state };
+}
+
+for (const method of ['getLoginInfo', 'accountLoginWithWallet']) {
+  test('DC.init completes WeChat once before returning and shares the result with ' + method, async () => {
+    const { dc, auth, state } = setupInit();
+    const steps = [];
+    assert.deepEqual(await Promise.all([dc.init(async step => steps.push(step)), dc.init()]), [true, true]);
+    assert.deepEqual(steps, [0, 1, 2, 3, 4]);
+    assert.equal(dc.userInfo.nftAccount, 'test-nft');
+    assert.equal(dc.publicKey.string(), 'app-public');
+    assert.equal(dc.privateKey, null);
+    assert.equal(await dc.init(), true);
+    const [account, error] = await auth[method]({ rememberLogin: false });
+    assert.equal(error, null);
+    assert.equal(account, dc.userInfo);
+    assert.equal(state.tokens, 1);
+    assert.equal(state.lookups, 1);
+    assert.equal(state.maintenance, 1);
+  });
+
+  test('DC.init keeps DC usable and forwards a rejected callback to ' + method, async () => {
+    const { dc, auth, state } = setupInit(true, 'wallet');
+    assert.equal(await dc.init(), true);
+    assert.equal(dc.publicKey, 'guest');
+    assert.deepEqual(await auth[method](), [null, state.failureError]);
+    assert.equal(state.lookups, 1);
+    assert.equal(state.tokens, 0);
+  });
+}
+
+test('DC.init does not look up a saved account on an ordinary visit', async () => {
+  const { dc, state } = setupInit(false);
+  assert.equal(await dc.init(), true);
+  assert.equal(state.lookups, 0);
+  assert.equal(dc.publicKey, 'guest');
+});
+
+test('logout discards an unread startup login', async () => {
+  const { dc, auth } = setupInit();
+  await dc.init();
+  await dc.exit();
+  auth.walletManager.getLoginInfo = async () => { throw new Error('not logined'); };
+  assert.equal((await auth.getLoginInfo())[1].message, 'not logined');
+  assert.equal(dc.userInfo, null);
+});
+
+test('a failed WeChat token request restores the temporary identity and preserves the error', async () => {
+  const { dc, auth, state } = setupInit(true, 'token');
+  assert.equal(await dc.init(), true);
+  assert.equal(dc.publicKey, 'guest');
+  assert.equal(dc.privateKey.publicKey, 'guest');
+  assert.deepEqual(await auth.getLoginInfo(), [null, state.failureError]);
+});
+
+test('an opt-out after initialization removes the remembered login without another authorization', async () => {
+  const { dc, auth, state } = setupInit();
+  const toggles = [];
+  auth.walletManager.setRememberLogin = async enabled => { toggles.push(enabled); };
+  await dc.init();
+  dc.userInfo.loginRemembered = true;
+  const [account, error] = await auth.getLoginInfo({ rememberLogin: false });
+  assert.equal(error, null);
+  assert.deepEqual(toggles, [false]);
+  assert.equal(account.loginRemembered, false);
+  assert.equal(state.lookups, 1);
+});
+
+test('strict address checks cannot reuse a concurrent unrestricted restore', async () => {
+  const { auth } = setup();
+  const [normal, strict] = await Promise.all([
+    auth.getLoginInfo(), auth.getLoginInfo({ requireEvmAddress: true }),
+  ]);
+  assert.ifError(normal[1]);
+  assert.equal(strict[0], null);
+  assert.ok(strict[1]);
+});
+
+test('an old bridge omitting ethAccount clears stale addresses without changing login preference', async () => {
+  const { auth } = setup();
+  auth.context.ethAddress = '0x' + 'ab'.repeat(20);
+  auth.context.accountInfo = { nftAccount: 'previous', account: auth.context.ethAddress };
+  auth.walletManager.confirmWalletLogin = async account => {
+    assert.equal(account.ethAccount, undefined);
+  };
+  const [, error] = await auth.getLoginInfo();
+  assert.ifError(error);
+  assert.equal(auth.context.ethAddress, '');
+  assert.deepEqual(auth.context.accountInfo, {});
+});
+
+for (const method of ['getLoginInfo', 'accountLoginWithWallet']) {
+  test(method + ' checks the address when consuming a startup WeChat login', async () => {
+    const { dc, auth, state } = setupInit();
+    await dc.init();
+    const [account, error] = await auth[method]({ requireEvmAddress: true });
+    assert.equal(account, null);
+    assert.equal(error.code, 'INVALID_WALLET_ADDRESS');
+    assert.equal(state.lookups, 1);
+  });
+}

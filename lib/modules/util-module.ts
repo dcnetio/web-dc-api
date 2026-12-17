@@ -6,7 +6,8 @@ import { DCContext, IFileOperations } from '../interfaces';
 import { createLogger } from '../util/logger';
 import { UtilManager } from '../../lib/implements/util/manager';
 import { IAppInfo } from '../../lib/common/types/types';
-import { Errors } from '../../lib/common/error';
+import { AppError, Errors } from '../common/error';
+import { walletAddress } from '../common/wallet-address';
 import { handleIpfsRequest } from '../common/service-worker';
 const logger = createLogger("UtilModule");
 export class UtilModule implements IUtilOperations {
@@ -54,50 +55,52 @@ export class UtilModule implements IUtilOperations {
     }
 
 
-    /**
-         * 设置应用信息,发布应用时调用  
-         * @param appId string 应用ID
-         * @param domain 
-         * @param owner 
-         * @param rewarder 
-         */
-    async setAppInfo(appId: string,fid:string="",domain:string,owner?: string,rewarder?: string): Promise<[boolean|null, Error | null]> {
-        if (!this.initialized) {
-            return [null, new Error("UtilModule not initialized")];
+  async registerAppId(appId: string): Promise<[boolean | null, Error | null]> {
+    return this.writeAppInfo(appId, "", "", true);
+  }
+
+  async setAppInfo(appId: string, fid = "", domain: string, owner?: string, rewarder?: string): Promise<[boolean | null, Error | null]> {
+    return this.writeAppInfo(appId, fid, domain, false, owner, rewarder);
+  }
+
+  private async writeAppInfo(
+    appId: string, fid: string, domain: string, createOnly: boolean,
+    owner?: string, rewarder?: string,
+  ): Promise<[boolean | null, Error | null]> {
+    if (!this.initialized) return [null, new Error("UtilModule not initialized")];
+    try {
+      if (!appId) throw new Error("appId is required");
+      const { publicKey, ethAddress } = this.context;
+      if (!publicKey) throw Errors.NO_USER_INFO;
+      const address = walletAddress(ethAddress);
+      const recipient = rewarder ? walletAddress(rewarder) : address;
+      if (!address || !recipient) throw Errors.INVALID_WALLET_ADDRESS;
+      const ownerKey = owner && owner.length >= 10 ? owner : publicKey.string();
+
+      const [app, error] = await this.getAppInfo(appId);
+      if (publicKey !== this.context.publicKey || ethAddress !== this.context.ethAddress) {
+        throw Errors.NO_USER_INFO;
+      }
+      if (error && !(error instanceof AppError && error.code === "APP_NOT_FOUND")) {
+        if (createOnly && !(error instanceof AppError)) {
+          throw new AppError("APP_LOOKUP_FAILED", error.message);
         }
-        
-        try {
-            if (!appId ) {
-                throw new Error("appId are required");
-            }
-              if(!this.context.publicKey || !this.context.ethAddress){
-                  throw  Errors.NO_USER_INFO;
-                }
-                if (!owner || owner.length < 10) {
-                     owner = this.context.publicKey.string();
-                }
-                if (!rewarder || rewarder.length < 10) {
-                    rewarder = this.context.ethAddress;
-                }
-            const [appInfo, error] = await  this.getAppInfo(appId);
-            if (appInfo && !error) {
-               if (appInfo.owner == owner && appInfo.rewarder == rewarder && appInfo.domain == domain && appInfo.fid == fid) {//已经与之前一致
-                    return [true, null];
-                }
-            }
-            await this.utilManager.setAppInfo(
-                appId,
-                domain,
-                owner,
-                rewarder,
-                fid
-            );
-            // 假设保存成功
-            return [true, null];
-        } catch (error) {
-            return [null, error as Error];
-        }     
-    };
+        throw error;
+      }
+      if (app) {
+        if (createOnly) throw Errors.APP_ID_EXISTS;
+        if (app.owner === ownerKey && app.rewarder === recipient && app.domain === domain && app.fid === fid) {
+          return [true, null];
+        }
+      } else if (!error) {
+        throw new AppError("APP_LOOKUP_FAILED", "empty app lookup response");
+      }
+      await this.utilManager.setAppInfo(appId, domain, ownerKey, recipient, fid);
+      return [true, null];
+    } catch (error) {
+      return [null, error instanceof Error ? error : new Error(String(error))];
+    }
+  }
 
     /**
    * 获取应用信息

@@ -20,6 +20,7 @@ import {
 import { SymmetricKey } from "../threaddb/common/key";
 import { peerIdFromString } from "@libp2p/peer-id";
 import { request } from "http";
+import { walletAddress } from "../../common/wallet-address";
 import { Errors } from "../../../lib/common/error";
 import { hexToBytes } from "@noble/curves/abstract/utils";
 
@@ -50,9 +51,16 @@ export class UtilManager {
     rewarder: string,
     fid: string = ""
   ): Promise<void> {
-    if (!this.context.publicKey || !this.context.ethAddress) {
-      throw Errors.NO_USER_INFO;
-    }
+    const { publicKey, ethAddress } = this.context;
+    if (!publicKey) throw Errors.NO_USER_INFO;
+    const assertSession = () => {
+      if (this.context.publicKey !== publicKey || this.context.ethAddress !== ethAddress) {
+        throw Errors.NO_USER_INFO;
+      }
+    };
+    const recipient = walletAddress(rewarder || ethAddress);
+    if (!recipient) throw Errors.INVALID_WALLET_ADDRESS;
+    const rewardAccount = hexToBytes(recipient.slice(2));
     if (!this.connectedDc.client) {
       throw Errors.NO_DC_PEER_CONNECTED;
     }
@@ -61,21 +69,18 @@ export class UtilManager {
     }
 
     const blockHeight = await this.chainUtil?.getBlockHeight();
-    if (blockHeight === undefined) {
+    if (!blockHeight) {
       throw Errors.FAIL_TO_GET_BLOCKHEIGHT;
     }
-    let ownerAccount = this.context.publicKey.bytes();
+    assertSession();
+    let ownerAccount = publicKey.bytes();
     if (owner && owner.length > 10) {
       ownerAccount = Ed25519PubKey.unmarshalString(owner).bytes();
-    }
-    let rewardAccount = hexToBytes(this.context.ethAddress.slice(2));
-    if (rewarder && rewarder.length > 10) {
-      rewardAccount = hexToBytes(rewarder.slice(2));
     }
     if (this.connectedDc.client.token == "") {
       const token = await this.connectedDc.client.GetToken(
         this.context.appInfo.appId || "",
-        this.context.publicKey.string(),
+        publicKey.string(),
         async (payload: Uint8Array): Promise<Uint8Array> => {
           return this.context.sign(payload);
         }
@@ -115,7 +120,9 @@ export class UtilManager {
     offset += serverPidBytes.length;
     preSign.set(new TextEncoder().encode(fid), offset);
     // 使用私钥签名
+    assertSession();
     const signature = await this.context.sign(preSign);
+    assertSession();
 
     await utilClient.setAppInfo(
       appIdBytes,
