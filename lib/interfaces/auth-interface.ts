@@ -16,7 +16,8 @@ import {
  */
 export interface IAuthOperations {
   /**
-   * 获取当前登录用户信息
+   * 初始化后调用一次，优先继续微信授权，否则尝试恢复已保存的登录。
+   * rememberLogin 为 false 时仍处理微信回跳，不恢复或保存凭据。
    * @returns 当前登录用户信息
    */
   getLoginInfo(options?: WalletLoginOptions): Promise<[Account | null, Error | null]>;
