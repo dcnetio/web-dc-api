@@ -36,6 +36,11 @@ test('the deferred wallet bridge shares loading and retries a failed initializat
   const first = manager.init(false);
   const second = manager.init(false);
   assert.equal(loads, 1);
+  const url = new URL(current.src);
+  assert.equal(url.pathname, '/iframe/');
+  assert.equal(url.searchParams.get('parentOrigin'), 'https://dapp.example');
+  assert.equal(url.searchParams.get('bridgeVersion'), '2');
+  assert.equal(url.searchParams.has('bridgeRetry'), false);
   current.onerror();
   assert.deepEqual(await Promise.all([first, second]), [false, false]);
   assert.equal(current, undefined);
@@ -625,4 +630,64 @@ test('storage key is created only for remembered logins, isolated per app and er
   assert.equal(second.loginStorageKey(read).length, 32);
   second.loginStorageKey({ type: 'setRememberLogin', data: { enabled: false } });
   assert.equal(records.size, 0);
+});
+
+for (const staleAgain of [false, true]) {
+  test('stale bridge reloads once and retries only encrypted restoration, stale again=' + staleAgain, async t => {
+    const previous = globalThis.document, previousStorage = globalThis.localStorage;
+    const records = new Map();
+    globalThis.localStorage = {
+      getItem: key => records.get(key),
+      setItem: (key, value) => records.set(key, value),
+    };
+    t.after(() => { globalThis.document = previous; globalThis.localStorage = previousStorage; });
+    const urls = [];
+    let frame;
+    globalThis.document = {
+      getElementById: () => frame,
+      createElement: () => ({ style: {}, remove() { frame = null; } }),
+      body: { appendChild(item) {
+        frame = item;
+        urls.push(new URL(item.src));
+        queueMicrotask(() => item.onload());
+      } },
+    };
+    const manager = new Manager({ appInfo: { appId: 'app' } });
+    manager.initConfig = async () => true;
+    manager.initCommChannel = async () => { await manager.init(false); };
+    manager.openConnect = () => assert.fail('no interactive retry');
+    manager.sendMessageToIframe = async request => {
+      assert.deepEqual(request, { type: 'getLoginInfo', data: { needQuickPassword: false, rememberLogin: true } });
+      const data = staleAgain || urls.length === 1
+        ? { success: false, message: 'fresh account login required' }
+        : { success: true, message: { appAccount: 'restored' } };
+      return { data: { data } };
+    };
+    if (staleAgain) {
+      await assert.rejects(manager.getLoginInfo(), /fresh account login required/);
+    } else {
+      assert.equal((await manager.getLoginInfo()).appAccount, 'restored');
+    }
+    assert.equal(urls.length, 2);
+    assert.equal(urls[0].searchParams.has('bridgeRetry'), false);
+    assert.ok(urls[1].searchParams.get('bridgeRetry'));
+    assert.equal(urls[1].searchParams.get('parentOrigin'), 'https://dapp.example');
+    // A WeChat redirect creates a new SDK instance and must retain only a working URL.
+    frame = null;
+    const afterRedirect = new Manager({ appInfo: { appId: 'app' } });
+    afterRedirect.initConfig = async () => true;
+    await afterRedirect.init(false);
+    assert.equal(urls[2].href, urls[staleAgain ? 0 : 1].href);
+  });
+}
+
+test('missing or inaccessible sessions never trigger a bridge reload', async () => {
+  for (const reason of ['not logined', 'stored login information is invalid']) {
+    const manager = new Manager({ appInfo: { appId: 'app' } });
+    let attempts = 0;
+    manager.initCommChannel = async () => { attempts++; };
+    manager.sendMessageToIframe = async () => ({ data: { data: { success: false, message: reason } } });
+    await assert.rejects(manager.getLoginInfo(), new RegExp(reason));
+    assert.equal(attempts, 1);
+  }
 });

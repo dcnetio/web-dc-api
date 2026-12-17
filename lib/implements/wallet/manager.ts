@@ -52,6 +52,9 @@ export class WalletManager {
   private walletIframeId: string = "dcWalletIframeId";
   private channelPort2: MessagePort | null = null;
   private iframeLoaded = false;
+  private readonly bridgeVersion = "2";
+  private readonly bridgeCacheKey = `dc_wallet_bridge_${walletUrl}_v${this.bridgeVersion}`;
+  private bridgeRetry = "";
   private bridgeInitPromise: Promise<boolean> | null = null;
   private walletIframeLoadPromise: Promise<boolean> | null = null;
   private pendingRememberLogin: Account | null = null;
@@ -220,7 +223,17 @@ export class WalletManager {
           void that.initConfig(that, 15000).then(finish, () => finish(false));
         };
         iframe.onerror = () => finish(false);
-        iframe.src = `${walletUrl.replace(/\/$/, "")}/iframe?parentOrigin=${encodeURIComponent(appOrigin)}`;
+        // 旧版入口 HTML 曾被长期缓存。协议变更时更新版本号，避免加载不支持 rememberLogin 的旧桥。
+        const bridgeUrl = new URL(`${walletUrl.replace(/\/$/, "")}/iframe/`);
+        bridgeUrl.searchParams.set("parentOrigin", appOrigin);
+        bridgeUrl.searchParams.set("bridgeVersion", that.bridgeVersion);
+        // 微信回跳会重建 SDK，沿用已确认可用的入口，避免再次命中旧 HTML。
+        let retry = that.bridgeRetry;
+        if (!retry) {
+          try { retry = localStorage.getItem(that.bridgeCacheKey) || ""; } catch {}
+        }
+        if (/^\d{1,16}$/.test(retry)) bridgeUrl.searchParams.set("bridgeRetry", retry);
+        iframe.src = bridgeUrl.href;
         document.body.appendChild(iframe);
       });
     } else {
@@ -705,52 +718,41 @@ export class WalletManager {
     if (options.rememberLogin === false) {
       throw new WalletError("此应用需要重新登录");
     }
-    return new Promise(async (resolve, reject) => {
-      try {
-        await this.initCommChannel();
-      } catch (error) {
-        reject(error);
-        return;
+    try {
+      let data = await this.readRememberedLogin();
+      // 旧桥只检查 needQuickPassword，甚至在读取凭据之前就拒绝恢复。
+      // 只重载一次隐藏桥，不能切换到旧版明文缓存，也不能打断正在进行的登录。
+      if (data.success === false && data.message === "fresh account login required" &&
+          !this.bridgeRetry && !this.openConnectPromise && !this.context.userInfo) {
+        this.bridgeRetry = String(Date.now());
+        this.channelPort2?.close();
+        this.channelPort2 = null;
+        this.iframeLoaded = false;
+        document.getElementById(this.iframeId)?.remove();
+        data = await this.readRememberedLogin();
+        if (data.success === true || data.message === "not logined") {
+          try { localStorage.setItem(this.bridgeCacheKey, this.bridgeRetry); } catch {}
+        }
       }
-      const message = {
-        type: "getLoginInfo",
-        // 只恢复新版加密会话，旧桥收到 needQuickPassword:false 时会拒绝读取旧缓存。
-        data: { needQuickPassword: false, rememberLogin: true },
-      };
-      this.sendMessageToIframe(message, 10000)
-        .then((response) => {
-          if (!response || !response.data || !response.data.data) {
-            console.warn("getLoginInfo response is null");
-            this.channelPort2 = null;
-            reject(new WalletError("getLoginInfo response is null"));
-            return;
-          }
-          const data = response.data?.data;
-          const messageData: Account = data.message;
-          if (data.success === false) {
-            this.channelPort2 = null;
-            reject(
-              new WalletError(
-                this.getWalletErrorMessage(data, "获取钱包登录信息失败"),
-              ),
-            );
-            return;
-          }
-          if (!messageData) {
-            this.channelPort2 = null;
-            reject(new WalletError("getLoginInfo messageData is null"));
-            return;
-          }
-          this.channelPort2 = null;
-          resolve(messageData);
-        })
-        .catch((error) => {
-          console.warn("getLoginInfo error", error);
-          this.channelPort2 = null;
-          reject(error);
-          return;
-        });
-    });
+      if (data.success === false) {
+        throw new WalletError(this.getWalletErrorMessage(data, "获取钱包登录信息失败"));
+      }
+      if (!data.message?.appAccount) throw new WalletError("getLoginInfo appAccount is null");
+      return data.message;
+    } finally {
+      this.channelPort2 = null;
+    }
+  }
+
+  private async readRememberedLogin() {
+    await this.initCommChannel();
+    const response = await this.sendMessageToIframe({
+      type: "getLoginInfo",
+      data: { needQuickPassword: false, rememberLogin: true },
+    }, 10000, false);
+    const data = response?.data?.data;
+    if (!data) throw new WalletError("getLoginInfo response is null");
+    return data;
   }
 
   async confirmWalletLogin(account: Account): Promise<void> {
