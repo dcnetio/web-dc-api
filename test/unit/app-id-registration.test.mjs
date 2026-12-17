@@ -21,13 +21,13 @@ const deps = {
     async setAppInfo(...args) { this.client.requests.push(args); }
   } },
 };
-function load(path) {
+function load(path, bindings = deps) {
   const source = readFileSync(new URL('../../lib/' + path + '.ts', import.meta.url), 'utf8');
   const compiled = ts.transpileModule(source, {
     compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS },
   }).outputText;
   const result = {};
-  new Function('exports', 'require', compiled)(result, id => deps[id.split('/').pop()] || {});
+  new Function('exports', 'require', compiled)(result, id => bindings[id.split('/').pop()] || {});
   return result;
 }
 deps.error = load('common/error');
@@ -113,4 +113,88 @@ test('session changes during lookup or signing stop the RPC', async () => {
     assert.equal((await util.registerAppId('app'))[1].code, 'NO_USER_INFO');
     assert.equal(calls.requests.length, 0);
   }
+});
+
+// Exercise the actual per-client and shared token caches with no network I/O.
+async function setupRpc() {
+  const state = { tokens: [], payloads: [], issued: 0 };
+  const { Client } = load('common/dcapi', {
+    abort: { createAbortController: () => new AbortController() },
+    'grpc-dc': { DCGrpcClient: class {
+      async GetToken(_app, _key, sign) {
+        await sign(new Uint8Array([1]));
+        return 'token-' + ++state.issued;
+      }
+    } },
+  });
+  const { UtilClient } = load('implements/util/client', {
+    error: deps.error,
+    dcnet_proto: { dcnet: { pb: { SetAppInfoRequest: class {
+      static encode(message) { return { finish: () => message }; }
+    } } } },
+    'grpc-libp2p-client': { Libp2pGrpcClient: class {
+      constructor(_node, _peer, token) { this.token = token; }
+      async unaryCall(method, bytes) {
+        assert.equal(method, '/dcnet.pb.Service/SetAppInfo');
+        state.tokens.push(this.token);
+        state.payloads.push(bytes);
+        if (state.reject) return state.reject();
+        if (this.token === 'token-1') throw new Error('invalid token');
+      }
+    } },
+  });
+  const client = new Client({}, {}, 'peer', 'protocol');
+  const dc = {
+    appInfo: { appId: 'host' }, publicKey: { string: () => 'owner' },
+    connectedDc: { client }, ethAddress: address,
+    sign: async () => new Uint8Array(64),
+  };
+  await client.GetToken('host', 'owner', dc.sign);
+  const rpc = new UtilClient(client, dc);
+  const write = () => rpc.setAppInfo(new TextEncoder().encode('yiwuyiwu'),
+    new Uint8Array(32), hexToBytes(address.slice(2)), new Uint8Array(), 22, 'peer', '', new Uint8Array(64));
+  return { state, dc, write };
+}
+
+test('a rejected cached token is replaced before retrying the same signed request once', async () => {
+  const { state, write } = await setupRpc();
+  await write();
+  assert.deepEqual(state.tokens, ['token-1', 'token-2']);
+  assert.equal(state.payloads[0], state.payloads[1]);
+});
+
+test('a timeout or repeated rejection never loops or blindly replays a write', async () => {
+  for (const message of ['deadline exceeded', 'invalid token']) {
+    const { state, write } = await setupRpc();
+    state.reject = () => { throw new Error(message); };
+    await assert.rejects(write, { message });
+    assert.deepEqual(state.tokens, message === 'invalid token' ? ['token-1', 'token-2'] : ['token-1']);
+  }
+});
+
+test('an account switch during token refresh cancels the retry', async () => {
+  const { dc, state, write } = await setupRpc();
+  dc.sign = async () => { dc.publicKey = undefined; return new Uint8Array(64); };
+  await assert.rejects(write, { code: 'NO_USER_INFO' });
+  assert.deepEqual(state.tokens, ['token-1']);
+});
+
+test('concurrent rejections share one refresh without clearing the replacement token', async () => {
+  const { state, write } = await setupRpc();
+  await Promise.all([write(), write()]);
+  assert.equal(state.issued, 2);
+  assert.deepEqual(state.tokens, ['token-1', 'token-1', 'token-2', 'token-2']);
+});
+
+test('a late rejection cannot clear a new session or trigger its wallet', async () => {
+  const { dc, state, write } = await setupRpc();
+  state.reject = () => {
+    dc.publicKey = { string: () => 'new-user' };
+    dc.connectedDc.client.setToken('new-session', 'host', 'new-user');
+    throw new Error('invalid token');
+  };
+  await assert.rejects(write, { code: 'NO_USER_INFO' });
+  assert.equal(dc.connectedDc.client.token, 'new-session');
+  assert.equal(state.issued, 1);
+  assert.deepEqual(state.tokens, ['token-1']);
 });
