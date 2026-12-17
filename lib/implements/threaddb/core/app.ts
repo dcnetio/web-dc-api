@@ -123,6 +123,8 @@ export interface Net extends net_Net {
 // 连接器实现  
 export class Connector {
   closed = false;
+  // Only the connection that opened a fresh DB may use its creator before publication.
+  creator?: { peer: PeerId; owner: Ed25519PubKey; expiresAt: number };
   public readonly token: Token
   
   constructor(  

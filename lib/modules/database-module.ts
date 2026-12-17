@@ -172,7 +172,6 @@ export class DatabaseModule implements DCModule, IDatabaseOperations {
       // 创建数据库
       const [threadId, err] = await this.context.dbManager.newDB(name, b32Rk, b32Sk, jsonCollections, fid);
       if (err) {
-        logger.error("创建数据库失败:", err);
         throw err;
       }
       

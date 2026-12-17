@@ -146,10 +146,11 @@ for (const [variant, fileFor] of variants) {
   test(`${variant} edge exchange distinguishes adjacent uint64 heads and empty replicas`, async () => {
     const local = 1n << 60n;
     let remote = local;
+    const Long = { fromString: BigInt };
+    const ThreadID = { fromBytes: () => id('t') };
     const Client = methods(fileFor, 'DBClient', ['exchangeEdges'], {
-      Long: { fromString: BigInt },
-      ThreadID: { fromBytes: () => id('t') },
-      net_pb: { pb: { ExchangeEdgesRequest: class {} } },
+      Long, ThreadID, protobuf$1: { Long }, threadsId: { ThreadID },
+      [variant === 'source' ? 'net_pb' : 'net$1']: { pb: { ExchangeEdgesRequest: class {} } },
       DBGrpcClient: class {
         async exchangeEdges() { return { edges: [{ threadID: [1], headsEdge: remote }] }; }
       },
@@ -518,7 +519,7 @@ for (const [variant, fileFor] of variants) {
 
   test(`${variant} a failed local DB probe never starts a snapshot restore`, async () => {
     let restores = 0;
-    const DC = methods(fileFor, 'DC', ['initUserDB'], {
+    const DC = methods(fileFor, 'DC', ['initUserDB', 'openUserDB'], {
       isExpectedThreadDBAbsence: err => err.message === 'db not found',
     });
     const dc = new DC();
@@ -644,15 +645,18 @@ for (const [variant, fileFor] of variants) {
       constructor(service, read) { this.value = `${service}/${read}`; }
       toString() { return this.value; }
     }
-    const Manager = methods(fileFor, 'DBManager', ['syncDBFromDC'], {
+    const Manager = methods(fileFor, 'DBManager', ['syncDBFromDC', 'getDBInfo', 'pullInitial'], {
       SymmetricKey: { fromString: value => value },
       [variant === 'source' ? 'ThreadKey' : 'Key$1']: ThreadKey,
       ...(variant === 'cjs' ? { peerId: { peerIdFromPrivateKey: () => id('writer') } } : { peerIdFromPrivateKey: () => id('writer') }),
       pullThreadBackgroundTimeout: 1,
-      [variant === 'source' ? 'Errors' : 'Errors$6']: { ErrorThreadIDValidation: new Error('invalid thread') },
+      isExpectedThreadDBAbsence: err => err.message === 'db not found',
+      [variant === 'source' ? 'Errors' : 'Errors$6']: {
+        ErrorThreadIDValidation: new Error('invalid thread'), ErrDBNotFound: new Error('db not found'),
+      },
     });
     const manager = new Manager();
-    const db = {};
+    const db = { datastore: markerStore() };
     manager.dbs = new Map([['thread', db]]);
     manager.decodeThreadId = async () => id('thread');
     manager.getLogKey = async () => ({});
@@ -668,6 +672,14 @@ for (const [variant, fileFor] of variants) {
     pullError = new Error('peer unavailable');
     assert.equal(await sync(), pullError);
     assert.match(String(await sync('wrong-key')), /key mismatch/);
+    await assert.rejects(manager.pullInitial(id('thread'), db), /peer unavailable/);
+    manager.dbs.set('thread', { datastore: db.datastore, getDBInfo: async () => ({ id: 'thread' }) });
+    assert.match(String((await manager.getDBInfo(id('thread')))[1]), /db not found/);
+    assert.equal(await sync(), pullError);
+    assert.match(String((await manager.getDBInfo(id('thread')))[1]), /db not found/);
+    pullError = null;
+    assert.equal(await sync(), null);
+    assert.equal((await manager.getDBInfo(id('thread')))[0].id, 'thread');
   });
 
   test(`${variant} failed first snapshot keeps its thread and partial rows for retry`, async () => {
@@ -747,9 +759,10 @@ for (const [variant, fileFor] of variants) {
       assert.equal(config.name, 'missing');
       this.collections.set(config.name, {});
     } };
+    localDB.datastore = markerStore();
     let reused = 0;
     let pulls = 0;
-    const Manager = methods(fileFor, 'DBManager', ['newDBFromAddr'], {
+    const Manager = methods(fileFor, 'DBManager', ['newDBFromAddr', 'pullInitial'], {
       [variant === 'source' ? 'ThreadDb' : 'DB']: { newDB: async (_store, _network, _id, opts) => {
         assert.equal(opts.collections.length, 0);
         return localDB;
@@ -758,6 +771,7 @@ for (const [variant, fileFor] of variants) {
     });
     const manager = new Manager();
     manager.dbs = new Map();
+    manager.context = {};
     manager.attachSnapshotThread = async () => { reused++; return true; };
     manager.wrapDB = async () => [{}, { collections: [{ name: 'existing' }, { name: 'missing' }] }, null];
     manager.network = { pullThread: async () => { pulls++; } };
@@ -1497,7 +1511,7 @@ for (const [variant, fileFor] of variants) {
   });
 
   test(`${variant} multi-peer synchronization waits for every selected peer and reports unavailable peers`, async () => {
-    const Network = methods(fileFor, 'Network', ['pullThreadDeal'], {
+    const Network = methods(fileFor, 'Network', ['pullThread', 'pullThreadDeal'], {
       Math: Object.assign(Object.create(Math), { random: () => 0.99 }),
       netPullingLimit: 500, IOS_RECORD_PULL_LIMIT: 100,
     });
@@ -1673,7 +1687,7 @@ test('snapshot export includes revisions and excludes indexes, then imports with
 
 test('new device can read a verified snapshot while the incremental refresh is pending', async () => {
   const fileFor = variants[0][1];
-  const DC = methods(fileFor, 'DC', ['initUserDB'], { isExpectedThreadDBAbsence: () => true });
+  const DC = methods(fileFor, 'DC', ['initUserDB', 'openUserDB'], { isExpectedThreadDBAbsence: () => true });
   const dc = new DC();
   dc.assertInitialized = () => {};
   dc.isIOSBrowser = () => true;
@@ -1710,16 +1724,174 @@ test('new device can read a verified snapshot while the incremental refresh is p
   assert.equal(pulls, 1, 'maintenance did not rescan a successful early refresh');
 });
 
+function markerStore() {
+  const keys = new Set();
+  return {
+    async has(key) { return keys.has(String(key)); },
+    async put(key) { keys.add(String(key)); },
+    async delete(key) { keys.delete(String(key)); },
+  };
+}
+
+function creationFixture() {
+  const tid = id('thread');
+  const reply = { id: tid, logs: [], addrs: ['a', 'b'].map(addr => ({ id: tid, addr })) };
+  const calls = { opens: 0, releases: 0, delays: [], warnings: [] };
+  const Manager = methods(variants[0][1], 'DBManager', ['newDB', 'newDBFromAddr', 'pullInitial', 'pullThreadBackground'], {
+    newGrpcClient: () => ({ requestThreadID: () => String(tid), createThread: () => reply }),
+    SymmetricKey: { fromString: String }, ThreadKey: class { defined() { return false; } },
+    ThreadToken: class {}, Type: {}, extractPeerIdFromMultiaddr: () => id('creator'),
+    uint32ToLittleEndianBytes: () => [], uint64ToLittleEndianBytes: () => [],
+    isValidName: () => true, pullThreadBackgroundTimeout: 1,
+    ThreadDb: { newDB: () => { calls.opens++; return { connector: {}, datastore: markerStore() }; } },
+    Errors: { ErrDBExists: new Error('db already exists') },
+    setTimeout: (resolve, ms) => { calls.delays.push(ms); resolve(); },
+    console: { ...quietConsole, warn: (...args) => calls.warnings.push(args) },
+  });
+  const manager = new Manager();
+  Object.assign(manager, {
+    connectedDc: { client: {}, nodeAddr: 'creator' }, chainUtil: { getBlockHeight: () => 1 },
+    decodeThreadId: () => tid, getLogKey: () => ({}), context: { sign: () => [], publicKey: {}, dbManager: manager },
+    dbs: new Map(), attachSnapshotThread: async () => false, wrapDB: () => [{}, {}, null],
+    dc: { acquireBackgroundTransport: async () => () => { calls.releases++; } },
+    network: {},
+  });
+  return { manager, calls, reply };
+}
+
+test('new account binds one DB before the first pull finishes and retries without reopening', async () => {
+  const { manager, calls } = creationFixture();
+  const gate = deferred();
+  const pulls = [];
+  manager.network.pullThread = async tid => {
+    pulls.push(String(manager.dbs.get(String(tid)).connector.creator.peer));
+    if (pulls.length === 1) {
+      await gate.promise;
+      throw new Error('No peers available for database synchronization');
+    }
+  };
+  const DC = methods(variants[0][1], 'DC', ['initUserDB', 'openUserDB']);
+  const bindings = [];
+  const dc = Object.assign(new DC(), {
+    assertInitialized() {}, auth: { refreshUserInfo: () => [{}, null] },
+    util: { createSymmetricKey: () => 'key' },
+    db: { newDB: manager.newDB.bind(manager), getDBInfo: thread => [{ id: thread }, null] },
+    setUserDefaultDB: async (_dc, thread) => { bindings.push(thread); return true; },
+  });
+  const [[info, err], second] = await Promise.all([dc.initUserDB([]), dc.initUserDB([])]);
+  assert.equal(second[0], info);
+  assert.equal(err, null);
+  assert.equal(info.id, 'thread');
+  assert.deepEqual(bindings, ['thread']);
+  assert.deepEqual(pulls, ['creator']);
+  gate.resolve();
+  await tick();
+  assert.deepEqual(pulls, ['creator', 'creator']);
+  assert.equal(calls.opens, 1);
+  assert.equal(calls.releases, 2);
+  assert.equal(calls.warnings.length, 0);
+});
+
+test('the creator can receive the first push only until chain publication or session change', async () => {
+  const sent = [];
+  const Network = methods(variants[0][1], 'Network', ['getPeers', 'getConnector', '_doPushRecord'], {
+    hexToUtf8: text => text, peerIdFromString: id,
+    DBClient: class { constructor(peer) { this.peer = peer; } async pushRecordToPeer() { sent.push(String(this.peer)); } },
+  });
+  const { manager } = creationFixture();
+  const net = manager.network = Object.assign(new Network(), {
+    context: manager.context, hostID: 'local', dcChain: { getObjNodes: async () => undefined },
+    getClient: async peer => [peer, null], pullThread: async () => {},
+  });
+  const [thread, error] = await manager.newDB('db', 'read', 'service', []);
+  assert.equal(error, null);
+  const connector = manager.dbs.get(thread).connector;
+  net.connectors = { thread: connector };
+  const creator = connector.creator;
+  const push = () => net._doPushRecord(id(thread), id('writer'), {}, 1);
+  await push();
+  net.dcChain.getObjNodes = async () => { throw new Error('chain temporarily unavailable'); };
+  await push();
+  net.dcChain.getObjNodes = async () => ['0xpublished'];
+  await push();
+  assert.deepEqual(sent, ['creator', 'creator', 'published']);
+  assert.equal(connector.creator, undefined);
+  net.dcChain.getObjNodes = async () => undefined;
+  await assert.rejects(push(), /No peers/);
+  for (const override of [{ owner: {} }, { expiresAt: 0 }, { peer: id('local') }]) {
+    connector.creator = { ...creator, ...override };
+    await assert.rejects(push(), /No peers/);
+  }
+});
+
+test('login rejects damaged configuration and never binds a stale account after a switch', async () => {
+  const DC = methods(variants[0][1], 'DC', ['initUserDB', 'openUserDB']);
+  let creates = 0, binds = 0;
+  const started = deferred(), gate = deferred();
+  const dc = Object.assign(new DC(), {
+    assertInitialized() {}, publicKey: {}, dbThreadId: '',
+    auth: { refreshUserInfo: () => [{ dbConfig: true }, null],
+      decrypt: () => [new TextEncoder().encode('thread||service'), null] },
+    util: { createSymmetricKey: () => 'key' },
+    db: { async newDB() { creates++; started.resolve(); return gate.promise; } },
+    async setUserDefaultDB() { binds++; return true; },
+  });
+  assert.match(String((await dc.initUserDB([]))[1]), /配置不完整/);
+  assert.equal(creates, 0);
+  dc.auth.refreshUserInfo = () => [{}, null];
+  const login = dc.initUserDB([]);
+  await started.promise;
+  dc.publicKey = {};
+  dc.dbThreadId = 'other-account';
+  gate.resolve(['old-thread', null]);
+  assert.match(String((await login)[1]), /切换/);
+  assert.equal(binds, 0);
+  assert.equal(dc.dbThreadId, 'other-account');
+});
+
+test('background creation retries are bounded and stop when the DB is replaced', async () => {
+  for (const replace of [false, true]) {
+    const { manager, calls } = creationFixture();
+    manager.network.pullThread = async () => {
+      if (replace) manager.dbs.set('thread', {});
+      throw new Error('offline');
+    };
+    const [thread, err] = await manager.newDB('db', 'rk', 'sk', []);
+    assert.equal(err, null);
+    assert.equal(thread, 'thread');
+    await tick();
+    assert.equal(calls.opens, 1);
+    assert.equal(calls.releases, replace ? 1 : 3);
+    assert.equal(calls.warnings.length, replace ? 0 : 1);
+    if (!replace) assert.deepEqual(calls.delays, [1000, 3000]);
+  }
+});
+
+test('creation preserves the original blocking error after registration across multiple addresses', async () => {
+  for (const reuse of [false, true]) {
+    const { manager, calls, reply } = creationFixture();
+    if (reuse) manager.attachSnapshotThread = async () => true;
+    else reply.logs.push({ head: { counter: 1 } });
+    const failure = new Error('remote history unavailable');
+    manager.network.pullThread = async () => { throw failure; };
+    const [thread, err] = await manager.newDB('db', 'rk', 'sk', []);
+    assert.equal(thread, '');
+    assert.equal(err, failure);
+    assert.equal(calls.opens, 1);
+  }
+});
+
 test('only fresh verified login snapshots can bypass the blocking network pull', async () => {
-  const Manager = methods(variants[0][1], 'DBManager', ['newDBFromAddr'], {
+  const Manager = methods(variants[0][1], 'DBManager', ['newDBFromAddr', 'pullInitial'], {
     createContext() {}, PullTimeout: 1, pullThreadBackgroundTimeout: 1,
     FileManager: class { async createSeekableFileStream() { return { createReadableStream() {}, getSize() { return 123; } }; } },
   });
   for (const [verified, login] of [[true, true], [false, true], [true, false]]) {
     const manager = new Manager();
     manager.dc = { dcNodeClient: {} };
+    manager.context = {};
     manager.dbs = new Map();
-    const db = {};
+    const db = { datastore: markerStore() };
     manager.preloadDBFromReader = async () => { manager.dbs.set('thread', db); return verified; };
     let ready = false;
     manager.network = { async pullThread() { throw new Error('slow peer failed'); } };

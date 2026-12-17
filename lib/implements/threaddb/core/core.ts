@@ -39,6 +39,11 @@ export interface IBlock {
 }
 
 
+export interface PullThreadOptions {
+  token?: ThreadToken;
+  multiPeersFlag?: boolean;
+}
+
 // 接口定义  
 export interface INet {  
   createThread( id: ThreadID, options: { token: ThreadToken; logKey?: Ed25519PrivKey|Ed25519PubKey, threadKey?: ThreadKey }): Promise<ThreadInfo>;  
@@ -46,7 +51,7 @@ export interface INet {
   getThread( id: ThreadID, ...opts: any[]): Promise<ThreadInfo>;  
   getThreadFromPeer( id: ThreadID, peer: PeerId, options: { token?: ThreadToken }): Promise<ThreadInfo>;
   deleteThread( id: ThreadID, ...opts: any[]): Promise<void>;  
-  pullThread( id: ThreadID,timeout: number, options: { token?: ThreadToken | undefined; multiPeersFlag?: boolean | undefined;} ): Promise<void>;  
+  pullThread(id: ThreadID, timeout: number, options: PullThreadOptions): Promise<void>;
   getPbLogs(id: ThreadID, forSnapshot?: boolean): Promise<[net_pb.pb.ILog[], IThreadInfo]>;
 }  
 
@@ -85,6 +90,7 @@ export class NewOptions {
   token?: ThreadToken | undefined; 
   fid?: string | undefined;
   snapshotDigest?: string;
+  creatorPeer?: PeerId;
 
   constructor(init?: Partial<NewOptions>) {  
       Object.assign(this, init);  

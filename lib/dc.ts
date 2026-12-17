@@ -69,6 +69,14 @@ export class DC implements DCContext {
   dbThreadId: string = ""; // 当前用户的去中心化数据库ID
   ethAddress: string = ""; // 以太坊格式的公钥,16进制字符串
   private postLoginMaintenance: Record<string, Promise<void>> = {};
+  private pendingUserDB?: {
+    owner: Ed25519PubKey | undefined;
+    appId?: string;
+    collections: ICollectionConfig[];
+    verno?: number;
+    reset: boolean;
+    promise: Promise<[IDBInfo | null, Error | null]>;
+  };
   private storagePurchaseNonce: { signer: string; next: bigint } | null = null;
   private storagePurchaseNonceLock: Promise<void> = Promise.resolve();
   private chainTransactionLock: Promise<void> = Promise.resolve();
@@ -1015,6 +1023,38 @@ export class DC implements DCContext {
     verno?: number, //版本编码,当版本编码变化时，需要重构表结构
     reset?: boolean,
   ): Promise<[IDBInfo | null, Error | null]> {
+    const owner = this.publicKey;
+    const appId = this.appInfo?.appId;
+    const isCurrent = () => this.publicKey === owner && this.appInfo?.appId === appId;
+    // Share identical requests. A different schema or reset must re-read the
+    // confirmed configuration after the current initialization finishes.
+    while (this.pendingUserDB) {
+      const pending = this.pendingUserDB;
+      if (pending.owner !== owner || pending.appId !== appId) break;
+      if (pending.reset === !!reset && pending.verno === verno &&
+          pending.collections.length === collections.length &&
+          collections.every((entry, i) => entry === pending.collections[i])) {
+        return pending.promise;
+      }
+      const [, error] = await pending.promise;
+      if (!isCurrent()) return [null, new Error("数据库初始化期间账号或应用已切换")];
+      if (error && !reset) return [null, error];
+    }
+    const promise = this.openUserDB(collections, verno, !!reset, isCurrent);
+    this.pendingUserDB = { owner, appId, collections, verno, reset: !!reset, promise };
+    try {
+      return await promise;
+    } finally {
+      if (this.pendingUserDB?.promise === promise) this.pendingUserDB = undefined;
+    }
+  }
+
+  private async openUserDB(
+    collections: ICollectionConfig[], verno: number | undefined, reset: boolean, isCurrent: () => boolean,
+  ): Promise<[IDBInfo | null, Error | null]> {
+    const checkSession = () => {
+      if (!isCurrent()) throw new Error("数据库初始化期间账号或应用已切换");
+    };
     const dbName = "user_threaddb";
     let userInfo: User | null = null;
     try {
@@ -1023,6 +1063,7 @@ export class DC implements DCContext {
         return [null, new Error("用户模块不存在")];
       }
       const [user, err] = await this.auth.refreshUserInfo();
+      checkSession();
       if (err) {
         return [null, err];
       }
@@ -1035,12 +1076,13 @@ export class DC implements DCContext {
         // 如果存在dbConfig，说明已经设置了应用数据库,进行解密
         try {
           const [dbConfig, err] = await this.auth.decrypt(userInfo.dbConfigRaw);
+          checkSession();
           if (err || !dbConfig) {
-            return [null, err as unknown as Error];
+            return [null, err || new Error("用户数据库配置解密失败")];
           }
           const threadDBInfo = new TextDecoder().decode(dbConfig);
           const threadDBInfos = threadDBInfo ? threadDBInfo.split("|") : [];
-          if (threadDBInfos && threadDBInfos.length >= 3) {
+          if (threadDBInfos[0]?.trim() && threadDBInfos[1]?.trim() && threadDBInfos[2]?.trim()) {
             const threadid = threadDBInfos[0] || "";
             const rk = threadDBInfos[1] || "";
             const sk = threadDBInfos[2] || "";
@@ -1053,24 +1095,29 @@ export class DC implements DCContext {
               return [null, new Error("数据库模块不存在")];
             }
             const [dbinfo, error] = await this.db.getDBInfo(threadid);
+            checkSession();
             if (error && !isExpectedThreadDBAbsence(error)) return [null, error];
             if (dbinfo != null && !error) {
               //本地数据库存在,检查是否需要表结构升级
               if (verno) {
                 //获取本地localVersion
                 const localVersion = await this.db.loadVerno(threadid);
+                checkSession();
                 // 同版本也检查缺失的集合和索引，但只持久化变更项。
                 const upgradeError = await this.db.upgradeCollections(threadid, collections);
+                checkSession();
                 if (upgradeError) return [null, upgradeError];
                 if (localVersion !== verno) await this.db.saveVerno(threadid, verno);
               }
+              checkSession();
               this.runPostLoginMaintenance(threadid, async (isIOS) => {
-                if (this.dbThreadId !== threadid) {
+                if (!isCurrent() || this.dbThreadId !== threadid) {
                   logger.info("跳过已失效会话的数据库维护");
                   return;
                 }
                 // 先确保本地容量，再写入远端拉取的数据。
                 await this.autoExpandDBSpace(this, threadid);
+                if (!isCurrent() || this.dbThreadId !== threadid) return;
                 // iOS 保留必要的数据拉取，但不使用多节点并发，减少首页内存峰值。
                 const refreshErr = await this.db!.refreshDBFromDC(
                   threadid,
@@ -1107,8 +1154,9 @@ export class DC implements DCContext {
                         );
                         if (!addErr && fileId) {
                           // Bind the exported heads and all encrypted rows to the account configuration.
-                          if (this.dbThreadId !== threadid) return;
+                          if (!isCurrent() || this.dbThreadId !== threadid) return;
                           const digest = bytesToHex(await sha256(fileBytes));
+                          if (!isCurrent() || this.dbThreadId !== threadid) return;
                           const remark = `${fileId}|${counts}|v1:${digest}`;
                           const confirmed = await this.setUserDefaultDB(
                             this,
@@ -1133,7 +1181,7 @@ export class DC implements DCContext {
                 await new Promise<void>((resolve) => {
                   setTimeout(resolve, isIOS ? 3000 : 5000);
                 });
-                if (!this.db) return;
+                if (!this.db || !isCurrent() || this.dbThreadId !== threadid) return;
                 const syncErr = await this.db.syncDBToDC(threadid);
                 if (syncErr) {
                   console.warn("后台同步数据库失败:", syncErr);
@@ -1159,7 +1207,9 @@ export class DC implements DCContext {
                 () => { snapshotReady = true; },
               );
               if (syncError) return [null, syncError];
+              checkSession();
               const [dbinfo, error] = await this.db.getDBInfo(threadid);
+              checkSession();
               if (dbinfo != null && !error) {
                 this.dbThreadId = dbinfo.id;
                 // Let the home page read the verified snapshot immediately.
@@ -1169,15 +1219,15 @@ export class DC implements DCContext {
                       .catch((error: Error) => error)
                   : undefined;
                 this.runPostLoginMaintenance(threadid, async (isIOS) => {
-                  if (this.dbThreadId !== threadid) {
+                  if (!isCurrent() || this.dbThreadId !== threadid) {
                     logger.info("跳过已失效会话的数据库维护");
                     return;
                   }
                   await this.autoExpandDBSpace(this, threadid);
-                  if (this.dbThreadId !== threadid) return;
+                  if (!isCurrent() || this.dbThreadId !== threadid) return;
                   // Retry a failed early refresh after capacity maintenance.
                   if (catchUp && !(await catchUp)) return;
-                  if (this.dbThreadId !== threadid) return;
+                  if (!isCurrent() || this.dbThreadId !== threadid) return;
                   const refreshErr = await this.db!.refreshDBFromDC(
                     threadid,
                     !isIOS,
@@ -1194,6 +1244,7 @@ export class DC implements DCContext {
               }
             }
           }
+          return [null, new Error("用户数据库配置不完整，已停止自动建库")];
         } catch (error: any) {
           return [null, error];
         }
@@ -1214,8 +1265,9 @@ export class DC implements DCContext {
         sk.toString(),
         collections,
       );
+      checkSession();
       if (newDBError || !threadId) {
-        return [null, newDBError];
+        return [null, newDBError || new Error("创建数据库未返回有效的线程 ID")];
       }
       if (threadId) {
         //数据库创建成功
@@ -1226,6 +1278,7 @@ export class DC implements DCContext {
           rk.toString(),
           sk.toString(),
         );
+        checkSession();
         if (!setUserDefaultDBRes) {
           // 设置用户默认DB失败
           return [null, new Error("设置用户去中心DB失败")];
@@ -1235,6 +1288,7 @@ export class DC implements DCContext {
         return [null, new Error("数据库模块不存在")];
       }
       const [dbinfo, error] = await this.db.getDBInfo(threadId);
+      checkSession();
       if (dbinfo != null && !error) {
         this.dbThreadId = dbinfo.id;
         return [dbinfo, null]; //返回dbinfo;

@@ -24,6 +24,7 @@ import {
   SymKey,
   IThreadInfo,
   ThreadMuliaddr,
+  type PullThreadOptions,
 } from "../core/core";
 import { ThreadToken } from "../core/identity";
 import { ILogstore } from "../core/logstore";
@@ -300,10 +301,27 @@ export class Network implements Net {
   }
 
   async getPeers(id: ThreadID): Promise<PeerId[] | undefined> {
-    const peers = await this.dcChain.getObjNodes(id.toString());
-    if (!peers) {
-      return undefined;
+    const [connector] = this.getConnector(id);
+    let peers: string[] | undefined;
+    let lookupError: unknown;
+    try {
+      peers = await this.dcChain.getObjNodes(id.toString());
+    } catch (err) {
+      lookupError = err;
     }
+    // Pull, push and refresh must agree on the storage peer for a new thread.
+    const creator = connector?.creator;
+    if (connector && creator) {
+      if (peers?.length || connector.closed || creator.expiresAt <= Date.now() ||
+          creator.owner !== this.context.publicKey || this.getConnector(id)[0] !== connector ||
+          creator.peer.toString() === this.hostID) {
+        connector.creator = undefined;
+      } else {
+        return [creator.peer];
+      }
+    }
+    if (lookupError) throw lookupError;
+    if (!peers?.length) return undefined;
     const peerIds: PeerId[] = [];
     for (const peer of peers) {
       const peerStr = hexToUtf8(peer.slice(2));
@@ -661,27 +679,14 @@ export class Network implements Net {
   async pullThread(
     id: ThreadID,
     timeout: number,
-    options: {
-      token?: ThreadToken | undefined;
-      multiPeersFlag?: boolean | undefined;
-    },
+    options: PullThreadOptions,
   ): Promise<void> {
     try {
-      try {
-        if (options.multiPeersFlag) {
-          await this.pullThreadDeal(id, options.multiPeersFlag);
-        } else {
-          await this.pullThreadDeal(id, false);
-        }
-      } catch (err) {
-        throw new Error(
-          `Error pulling thread ${id.toString()}: ${
-            err instanceof Error ? err.message : String(err)
-          }`,
-        );
-      }
+      await this.pullThreadDeal(id, options.multiPeersFlag);
     } catch (err) {
-      throw err;
+      throw new Error(
+        `Error pulling thread ${id.toString()}: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 
@@ -2305,13 +2310,6 @@ export class Network implements Net {
     counter: number,
   ): Promise<void> {
     try {
-      const addrs: TMultiaddr[] = [];
-      const info = await this.logstore.getThread(tid);
-      for (const l of info.logs) {
-        if (l.addrs && l.addrs.length > 0) {
-          addrs.push(...l.addrs);
-        }
-      }
       const peers = await this.getPeers(tid);
       if (!peers) throw new Error(`No peers for thread ${tid}`);
       let lastError: unknown = null;

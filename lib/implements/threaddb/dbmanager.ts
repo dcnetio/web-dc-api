@@ -399,6 +399,7 @@ export class DBManager {
     onVerifiedSnapshot?: () => void,
   ): Promise<ThreadDb> {
     const id = addr.id;
+    const owner = this.context.publicKey;
 
     //   return await this.lock.acquire('dbs', async () => {
 
@@ -451,9 +452,7 @@ export class DBManager {
       if (verified && onVerifiedSnapshot) {
         onVerifiedSnapshot();
       } else if (opts.block) {
-        await this.network.pullThread(id, pullThreadBackgroundTimeout, {
-          token: opts.token,
-        });
+        await this.pullInitial(id, db, opts.token);
       } else {
         // Background pull
         this.pullThreadBackground(id, opts.token);
@@ -487,27 +486,53 @@ export class DBManager {
 
     this.dbs.set(id.toString(), db);
 
-    if (opts.block) {
-      await this.network.pullThread(id, pullThreadBackgroundTimeout, {
-        token: opts.token,
-      });
+    // Only a newly attached, empty thread can finish creation before its first pull.
+    if (opts.block || (opts.creatorPeer && reusedThread)) {
+      await this.pullInitial(id, db, opts.token);
     } else {
-      // Background pull
-      this.pullThreadBackground(id, opts.token);
+      if (owner !== this.context.publicKey) throw new Error("Account changed while opening database");
+      if (opts.creatorPeer && db.connector && owner) {
+        db.connector.creator = { peer: opts.creatorPeer, owner, expiresAt: Date.now() + 60_000 };
+      }
+      void this.pullThreadBackground(id, opts.token, !!opts.creatorPeer);
     }
     return db;
     // });
   }
 
-  private async pullThreadBackground(id: ThreadID, token?: ThreadToken) {
-    try {
-      await this.network.pullThread(id, pullThreadBackgroundTimeout, {
-        token: token,
-      });
-    } catch (err: any) {
-      console.error(`🚨 Fatal error during database preload: ${err instanceof Error ? err.message : err}`);
-      console.warn(`Error pulling thread ${id}:`, err);
+  // A partially populated store must not pass the next login's local DB probe.
+  private async pullInitial(id: ThreadID, db: ThreadDb, token?: ThreadToken) {
+    const pending = new Key("/initial-pull-v1");
+    await db.datastore.put(pending, new Uint8Array([1]));
+    await this.network.pullThread(id, pullThreadBackgroundTimeout, { token });
+    await db.datastore.delete(pending);
+  }
+
+  private async pullThreadBackground(id: ThreadID, token?: ThreadToken, fresh = false) {
+    const db = this.dbs.get(id.toString());
+    if (!db) return;
+    const owner = this.context.publicKey;
+    const isCurrent = () => this.context.dbManager === this && this.context.publicKey === owner &&
+      this.dbs.get(id.toString()) === db && !db.connector?.closed;
+    const delays = fresh ? [0, 1000, 3000] : [0];
+    let lastError: unknown;
+    for (const delay of delays) {
+      if (delay) await new Promise<void>(resolve => setTimeout(resolve, delay));
+      if (!isCurrent()) return;
+      try {
+        const release = await this.dc.acquireBackgroundTransport();
+        try {
+          if (!isCurrent()) return;
+          await this.network.pullThread(id, pullThreadBackgroundTimeout, { token });
+          return;
+        } finally {
+          release();
+        }
+      } catch (error) {
+        lastError = error;
+      }
     }
+    console.warn(`Background synchronization failed for thread ${id}`, lastError);
   }
 
   /**
@@ -1305,11 +1330,15 @@ export class DBManager {
       const sk = SymmetricKey.fromString(b32Sk);
       const rk = SymmetricKey.fromString(b32Rk);
       const threadKey = new ThreadKey(sk, rk);
-      if (this.dbs.has(tID.toString())) {
+      const openDB = this.dbs.get(tID.toString());
+      if (openDB) {
         const existing = await this.network.getThread(tID);
         if (existing.key?.toString() !== threadKey.toString()) throw new Error("Database key mismatch");
-        if (block) await this.network.pullThread(tID, pullThreadBackgroundTimeout, {});
-        else void this.pullThreadBackground(tID);
+        if (block) {
+          await this.network.pullThread(tID, pullThreadBackgroundTimeout, {});
+          const pending = new Key("/initial-pull-v1");
+          if (await openDB.datastore.has(pending)) await openDB.datastore.delete(pending);
+        } else void this.pullThreadBackground(tID);
         return null;
       }
       let connectedFlag = false;
@@ -1538,11 +1567,16 @@ export class DBManager {
     }
     try {
       const dbClient = newGrpcClient(this.connectedDc.client, this.network);
+      const owner = this.context.publicKey;
+      const checkOwner = () => {
+        if (!owner || owner !== this.context.publicKey || this.context.dbManager !== this) {
+          throw new Error("Database session changed during creation");
+        }
+      };
       const tidStr = await dbClient.requestThreadID();
+      checkOwner();
       const threadID = await this.decodeThreadId(tidStr);
       const logKey = await this.getLogKey(threadID);
-      const lpk = logKey.publicKey;
-      const lid = peerIdFromPrivateKey(logKey);
       const sk = SymmetricKey.fromString(b32Sk);
       const rk = SymmetricKey.fromString(b32Rk);
       const threadKey = new ThreadKey(sk, rk);
@@ -1573,7 +1607,9 @@ export class DBManager {
         ...typeValue,
         ...peerIdValue,
       ]);
+      checkOwner();
       const signature = await this.context.sign(preSign);
+      checkOwner();
 
       // Create thread options
       const opts: NewThreadOptions = {
@@ -1584,6 +1620,11 @@ export class DBManager {
         signature: signature,
       };
       const threadInfo = await dbClient.createThread(threadID.toString(), opts);
+      checkOwner();
+      if (threadInfo.id.toString() !== threadID.toString()) {
+        throw new Error("CreateThread returned a different thread ID");
+      }
+      if (!threadInfo.addrs.length) throw new Error("CreateThread returned no usable addresses");
       const collections = collectionInfos.map((info) => ({
         name: info.name,
         schema: info.schema,
@@ -1595,28 +1636,25 @@ export class DBManager {
         collections: collections,
         key: threadKey,
         logKey: logKey,
-        block: true,
+        block: !!fid?.trim() || threadInfo.logs.some(log => (log.head?.counter ?? 0) > 0),
+        creatorPeer: rPeerId,
         fid: fid,
       };
 
       // Try creating database
       const errors: string[] = [];
       for (const multiAddr of threadInfo.addrs) {
+        checkOwner();
         try {
           await this.newDBFromAddr(multiAddr, threadKey, dbOpts);
-          break;
-        } catch (error: any) {
-          errors.push(error.message);
+          return [threadID.toString(), null];
+        } catch (error) {
+          // Once registered, retrying another address would hide the real pull error.
+          if (this.dbs.has(threadID.toString())) throw error;
+          errors.push(error instanceof Error ? error.message : String(error));
         }
       }
-
-      if (errors.length === threadInfo.addrs.length) {
-        throw new Error(`create db failed:${errors.join(",")}`);
-      }
-      //移除log与thread的添加,只有在推送记录时才添加
-     // const ctx = createContext(30000);
-     //    this.addLogToThreadStart(ctx, threadID, lid);
-      return [threadID.toString(), null];
+      throw new Error(`create db failed:${errors.join(",")}`);
     } catch (error) {
       return ["", error as Error];
     }
@@ -1755,7 +1793,7 @@ export class DBManager {
     let dbInfo: IDBInfo | null = null;
     try {
       const db = this.dbs.get(id.toString());
-      if (!db) {
+      if (!db || await db.datastore.has(new Key("/initial-pull-v1"))) {
         throw Errors.ErrDBNotFound;
       }
       dbInfo = await db.getDBInfo(opts);
