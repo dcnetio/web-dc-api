@@ -691,3 +691,86 @@ test('missing or inaccessible sessions never trigger a bridge reload', async () 
     assert.equal(attempts, 1);
   }
 });
+
+test('password login after switching tabs survives exit and takes priority over the H5 WeChat dialog', async t => {
+  const storage = new Map();
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value),
+    removeItem: key => storage.delete(key),
+  } });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'localStorage', original);
+    else delete globalThis.localStorage;
+    delete globalThis.__showWechatLogin;
+  });
+  const options = { needQuickPassword: false, rememberLogin: false };
+  const urls = [];
+  let account = { appAccount: 'app-key', ethAccount: 'wallet', accountInfo: { account: 'wallet' } };
+  function create(appId = 'app') {
+    const manager = new Manager({ appInfo: { appId } });
+    manager.openWalletForChannel = async opts => {
+      urls.push(new URL(manager.getWalletPageUrl(opts)).searchParams);
+      return null;
+    };
+    manager.sendMessageToIframe = async message => ({ data: { data: message.type === 'exit' ? { success: true } : { message: account } } });
+    return manager;
+  }
+  const first = create();
+  await first.confirmWalletLogin(await first.openConnect({}, first.resolveLoginOptions(options)));
+  assert.equal(urls[0].get('loginMethod'), 'wechat');
+  assert.equal(urls[0].has('method'), false);
+  await first.exitLogin();
+  assert.deepEqual([...storage.values()], ['1']);
+
+  const returning = create();
+  returning.isWechatH5 = () => true;
+  globalThis.__showWechatLogin = () => assert.fail('unexpected WeChat dialog');
+  await returning.confirmWalletLogin({ appAccount: 'app-key' });
+  const resolved = returning.resolveLoginOptions(options);
+  assert.equal(resolved.rememberLogin, false);
+  await returning.openConnect({}, resolved);
+  assert.equal(urls[1].get('loginMethod'), 'password');
+  assert.equal(urls[1].get('needQuickPassword'), 'true');
+  assert.notEqual(create('other').resolveLoginOptions(options).loginMethod, 'password');
+  assert.equal(returning.resolveLoginOptions({ loginMethod: 'password', ...options }).needQuickPassword, false);
+  assert.equal(returning.effectiveLoginOptions(options, { loginMethod: 'wechat' }).loginMethod, 'wechat');
+  for (const loginMethod of ['phone', 'wechat']) {
+    const explicit = returning.resolveLoginOptions({ loginMethod });
+    assert.equal(new URL(returning.getWalletPageUrl(explicit)).searchParams.get('method'), loginMethod);
+  }
+
+  account = { appAccount: 'phone-key', ethAccount: '', accountInfo: { account: 'phone' } };
+  await returning.confirmWalletLogin(await returning.openConnect({}, resolved));
+  assert.equal(storage.size, 0);
+  assert.notEqual(create().resolveLoginOptions(options).loginMethod, 'password');
+});
+
+for (const blocked of [false, true]) {
+  test(`restored password login survives exit without accountInfo (storage blocked=${blocked})`, async t => {
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    const storage = new Map();
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() {
+      if (blocked) throw new Error('storage unavailable');
+      return {
+        getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value),
+        removeItem: key => storage.delete(key),
+      };
+    } });
+    t.after(() => {
+      if (original) Object.defineProperty(globalThis, 'localStorage', original);
+      else delete globalThis.localStorage;
+    });
+    const manager = new Manager({ appInfo: { appId: 'restored' } });
+    let ethAccount = 'wallet-address';
+    manager.readRememberedLogin = async () => ({ success: true, message: { appAccount: 'key', ethAccount } });
+    manager.sendMessageToIframe = async () => ({ data: { data: { success: true } } });
+    await manager.confirmWalletLogin(await manager.getLoginInfo());
+    await manager.exitLogin();
+    assert.equal(manager.resolveLoginOptions({ needQuickPassword: false }).loginMethod, 'password');
+    assert.equal(manager.resolveLoginOptions({ loginMethod: 'phone' }).loginMethod, 'phone');
+    ethAccount = '';
+    await manager.confirmWalletLogin(await manager.getLoginInfo());
+    assert.notEqual(manager.resolveLoginOptions().loginMethod, 'password');
+  });
+}

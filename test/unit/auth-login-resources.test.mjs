@@ -331,3 +331,17 @@ for (const method of ['getLoginInfo', 'accountLoginWithWallet']) {
     }
   });
 }
+test('wallet password preference cannot turn the DApp account cache back on', async () => {
+  const state = setup();
+  state.iframe = true;
+  state.auth.walletManager.resolveLoginOptions = () => ({ loginMethod: 'password', needQuickPassword: true, rememberLogin: true });
+  state.auth.walletManager.openConnect = async (accountInfo, options) => {
+    assert.equal(accountInfo, null);
+    assert.equal(options.loginMethod, 'password');
+    return { appAccount: Uint8Array.of(1), accountInfo: { nftAccount: 'verified' } };
+  };
+  const [, error] = await state.auth.accountLoginWithWallet({ needQuickPassword: false, rememberLogin: true });
+  assert.equal(error, null);
+  assert.equal(state.savedReads || 0, 0);
+  assert.equal(state.savedWrites || 0, 0);
+});

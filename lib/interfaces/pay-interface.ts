@@ -836,6 +836,10 @@ export interface IPayOperations {
      */
     account: string;
     /**
+     * 业务应用 ID，默认使用当前应用。微信授权后重建订单时须与原订单的 dappid 一致。
+     */
+    dappid?: string;
+    /**
      * 套餐编码。
      */
     packageCode: string;

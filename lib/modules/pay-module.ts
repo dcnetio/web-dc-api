@@ -1022,6 +1022,15 @@ export class PayModule implements DCModule, IPayOperations {
     return list;
   }
 
+  // 微信授权后收银台会重建订单，必须与原订单使用同一个业务应用 ID。
+  private resolveOrderAppId(options: { dappid?: string; priceKey?: string }): string {
+    const appId = options.dappid?.trim() || this.dcContext?.appInfo?.appId?.trim();
+    if (!appId && options.priceKey) {
+      throw new Error("自由定价订单缺少应用 ID，请配置 appInfo.appId");
+    }
+    return appId || "";
+  }
+
   /**
    * 创建支付订单。
    * @param options 下单参数
@@ -1044,6 +1053,7 @@ export class PayModule implements DCModule, IPayOperations {
       throw new Error("支付套餐ID无效，无法创建订单");
     }
 
+    const dappid = this.resolveOrderAppId(options);
     const grpcClient = await this.getPayGrpcClient();
     const account = String(options.account || this.getCurrentAccount()).trim();
     if (!account) {
@@ -1057,15 +1067,12 @@ export class PayModule implements DCModule, IPayOperations {
         total: Number(options.amountCents || 0),
       }),
       timeExpire: this.buildOrderExpireTime(10),
-      dappid: options.dappid || this.dcContext.appInfo.appId || "dianping",
+      dappid: dappid || "dianping",
       attach: String(options.attach || ""),
       isRenew: options.isRenew === true,
       oldNo: Number(options.oldNo || 0),
       priceKey: String(options.priceKey || ""),
-      recommender: this.resolveRecommender(
-        options.recommender,
-        options.dappid || this.dcContext.appInfo.appId,
-      ),
+      recommender: this.resolveRecommender(options.recommender, dappid),
     });
     const requestBytes = pb.CreateOrderRequest.encode(request).finish();
     const responseBytes = await grpcClient.unaryCall(
@@ -1894,6 +1901,7 @@ export class PayModule implements DCModule, IPayOperations {
    */
   buildHostedCheckoutUrl(options: {
     account: string;
+    dappid?: string;
     packageCode: string;
     packageName: string;
     amountCents: number;
@@ -1913,6 +1921,8 @@ export class PayModule implements DCModule, IPayOperations {
       throw new Error(`hostedPayBaseUrl 格式无效：${this.hostedPayBaseUrl}`);
     }
     target.searchParams.set("account", String(options.account || ""));
+    const dappid = this.resolveOrderAppId(options);
+    if (dappid) target.searchParams.set("dappid", dappid);
     target.searchParams.set("pkg_id", String(options.packageCode || ""));
     target.searchParams.set("amount", String(options.amountCents || 0));
     target.searchParams.set("return_url", options.returnUrl || "");

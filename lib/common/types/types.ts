@@ -63,7 +63,7 @@ export interface WalletLoginOptions {
   needQuickPassword?: boolean;
   /** 默认记住登录，与快捷密码独立。传 false 只保留当前页面会话。 */
   rememberLogin?: boolean;
-  /** 普通手机浏览器默认 phone，其他环境默认 wechat。用户仍可切换。 */
+  /** 默认优先解锁上次使用的密码账号，否则普通手机浏览器选 phone，其他环境选 wechat。 */
   loginMethod?: "wechat" | "phone" | "password";
 }
 

@@ -304,8 +304,9 @@ export class AuthModule implements DCModule, IAuthOperations {
       await this.assertInitialized();
       const loginOptions = this.walletManager.resolveLoginOptions(requestedOptions);
       let nAccountInfo = null;
-      // 需要返回用户信息的情况下，而且没有传过来的时候，则需要从本地获取
-      const useSavedAccount = loginOptions.needQuickPassword !== false && loginOptions.rememberLogin !== false;
+      // 钱包可按上次登录方式提示解锁，但不能因此重新开启调用方关闭的账号缓存。
+      const useSavedAccount = requestedOptions.needQuickPassword !== false &&
+        loginOptions.needQuickPassword !== false && loginOptions.rememberLogin !== false;
       if (useSavedAccount && isIframeOpen()) {
         const currentAccount = await getData(store_account, "currentAccount");
         nAccountInfo =
