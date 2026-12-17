@@ -99,6 +99,7 @@ export class DC implements DCContext {
 
   // 状态标志
   private initialized: boolean = false;
+  private initPromise?: Promise<boolean>;
 
   /**
    * 创建DC实例
@@ -224,10 +225,17 @@ export class DC implements DCContext {
   init = async (
     backStep?: (step: number) => Promise<void>,
   ): Promise<boolean> => {
-    if (this.initialized) {
-      logger.warn("DC已经初始化，跳过重复初始化");
-      return true;
+    if (this.initPromise) return this.initPromise;
+    if (this.initialized) return true;
+    this.initPromise = this.initializeDC(backStep);
+    try {
+      return await this.initPromise;
+    } finally {
+      this.initPromise = undefined;
     }
+  };
+
+  private async initializeDC(backStep?: (step: number) => Promise<void>): Promise<boolean> {
     backStep && (await backStep(0));
 
     let createChain = false;
@@ -284,20 +292,21 @@ export class DC implements DCContext {
           }
           // 在这里设置初始化标志，确保后续模块方法可以正常访问
           this.initialized = true;
-          backStep && (await backStep(3));
-
           // 设置默认私钥
           const seed = crypto.getRandomValues(new Uint8Array(32));
           this.privateKey = Ed25519PrivKey.fromSeed(seed);
           const pubKey = this.privateKey.publicKey;
           this.publicKey = pubKey;
 
-          backStep && (await backStep(4));
           // 是iframe打开的需要存储登录信息
           if (isIframeOpen()) {
             // indexDB初始
             initializeDatabase();
           }
+          // 默认身份就绪后再恢复微信登录，避免覆盖钱包公钥。普通启动不查询钱包。
+          await this.auth?.resumeWechatLogin();
+          backStep && (await backStep(3));
+          backStep && (await backStep(4));
           return true;
         } catch (error) {
           logger.error("连接到DC节点失败:", error);
@@ -311,7 +320,7 @@ export class DC implements DCContext {
       logger.error("DC初始化失败:", error);
       return false;
     }
-  };
+  }
 
   setAppInfo(appInfo: APPInfo): void {
     this.appInfo = appInfo;

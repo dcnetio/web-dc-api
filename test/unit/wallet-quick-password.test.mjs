@@ -218,6 +218,18 @@ test('an in-progress login snapshots its options and rejects a conflicting concu
   assert.equal(sent[0].loginMethod, 'phone');
 });
 
+test('getLoginInfo never falls back to a saved account for an unclaimed WeChat return', async t => {
+  const previous = globalThis.window;
+  t.after(() => { globalThis.window = previous; });
+  const href = 'https://dapp.example/?dc_wechat_state=' + 'b'.repeat(64) + '&dc_wechat_code=once';
+  globalThis.window = { location: { href }, sessionStorage: { getItem: () => null } };
+  const manager = new Manager({ appInfo: { appId: 'app' } });
+  manager.readRememberedLogin = () => assert.fail('must not recover a different account');
+  manager.openConnect = () => assert.fail('must not exchange an unclaimed callback');
+  await assert.rejects(manager.getLoginInfo(), /微信.*重新登录/);
+  assert.equal(window.location.href, href);
+});
+
 test('getLoginInfo defaults older WeChat callbacks to remembered login without a quick password', async () => {
   const manager = new Manager({ appInfo: { appId: 'app' } });
   let callback = { code: 'once', state: 'a'.repeat(64), options: { needQuickPassword: false, loginMethod: 'wechat' } };

@@ -220,7 +220,7 @@ console.log(notes);
 | `ethAccount` | `string` | EVM 兼容账号 |
 | `dc.publicKey?.string()` | `string` | 当前 DC 身份公钥；钱包登录成功后才是当前用户的应用公钥 |
 
-`dc.init()` 的第 4 步会先创建临时身份，因此不能只用 `dc.publicKey` 是否存在来判断钱包登录状态。业务模块调用前应以 `accountLoginWithWallet()` 成功返回 `Account` 为准；需要在其他代码路径校验时，同时检查 `dc.userInfo` 和 `dc.publicKey`。正常退出请使用 `await dc.exit()`，不要只调用 `auth.exitLogin()` 后继续复用旧身份字段。
+`dc.init()` 会先创建临时身份，因此不能只用 `dc.publicKey` 是否存在来判断钱包登录状态。业务模块调用前应以 `accountLoginWithWallet()` 成功返回 `Account` 为准；需要在其他代码路径校验时，同时检查 `dc.userInfo` 和 `dc.publicKey`。正常退出请使用 `await dc.exit()`，不要只调用 `auth.exitLogin()` 后继续复用旧身份字段。
 
 ## 初始化配置
 
@@ -274,14 +274,19 @@ SDK 按钱包来源和应用 ID 在 DApp 本地记录上次是否使用密码登
 
 默认公众号 AppID 来自 `config.prod.json`。使用其他公众号时，在导入 SDK 前设置 `globalThis.walletWechatOfficialAppId`，并使其与登录服务的 `WECHAT_OFFICIAL_APP_ID` 一致。部署此入口需配套更新 dcapi、wallet-web 和 login-server。
 
-DApp 顶层导航会重新加载页面。应在 SDK 初始化消费回调参数前记录 `dc_wechat_state`、`dc_wechat_code` 或 `dc_wechat_error` 是否存在，首次登录或关闭自动登录时也应继续本次授权。已有启动恢复逻辑可调用：
+微信授权会重新加载 DApp。`dc.init()` 识别并完成当前应用的微信回跳，沿用发起授权时的登录选项。成功后可直接读取 `dc.userInfo`。授权失败仍允许 SDK 初始化成功，`init()` 的布尔值只表示初始化结果。普通启动不会自动向钱包查询已保存的账号。
+
+已有应用在初始化后首次调用 `getLoginInfo()` 或 `accountLoginWithWallet()` 时会复用本次微信登录结果（含失败），无需解析微信参数。推荐启动时统一调用 `getLoginInfo()` 更新页面和用户数据库。即使本地没有 threadID 或登录标记也应读取登录结果。SDK 无法直接更新 DApp 的界面状态。
 
 ```ts
-if (wechatReturning || autoLoginEnabled) {
-  const [account, error] = await dc.auth.getLoginInfo({ rememberLogin: autoLoginEnabled });
-  if (account && !error) onLoginSuccess(account);
+// 在 dc.init() 成功后执行，未提供自动登录开关的应用可以省略参数。
+const [account, error] = await dc.auth.getLoginInfo({ rememberLogin: autoLoginEnabled });
+if (!error && account?.nftAccount) {
+  await onLoginSuccess(account); // 与手动登录共用账户状态更新和用户数据库初始化逻辑
 }
 ```
+
+请等待调用结束再决定是否展示登录页。没有可恢复的会话时保留手动登录入口，由用户点击后调用 `accountLoginWithWallet()`。同一实例、同一应用且记住登录设置一致时，并发的 `getLoginInfo()` 共享一次处理结果。回跳校验失败时本次调用不会改用缓存账号。
 
 此流程需要配套更新 dcapi 和 wallet-web。SDK 仍能处理旧流程中的 `dc_wechat_ticket`。授权回跳依赖当前标签页的 sessionStorage，回调被消费后刷新需重新发起授权。中转页允许浏览器省略 Referer，DApp 在回跳后使用本次授权的 state 恢复登录。
 

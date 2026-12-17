@@ -88,10 +88,14 @@ export class WechatRedirect {
     this.capture();
   }
 
+  static hasReturnParams(url: URL): boolean {
+    return WECHAT_RETURN_PARAMS.some(key => url.searchParams.has(key));
+  }
+
   private capture(): void {
     if (typeof window === "undefined") return;
     const url = new URL(window.location.href);
-    if (!WECHAT_RETURN_PARAMS.some(key => url.searchParams.has(key))) return;
+    if (!WechatRedirect.hasReturnParams(url)) return;
     // Another SDK instance on the same page may own this callback.
     let claimed = false;
     try {

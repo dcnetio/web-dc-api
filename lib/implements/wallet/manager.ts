@@ -734,11 +734,18 @@ export class WalletManager {
     });
   }
 
-  // 获取用户登录过的
-  async getLoginInfo(options: WalletLoginOptions = {}): Promise<Account> {
+  hasWechatCallback(): boolean {
     this.syncWechatApp();
+    return this.wechatRedirect.hasCallback();
+  }
+
+  async getLoginInfo(options: WalletLoginOptions = {}): Promise<Account> {
     // A fresh OAuth callback must never be replaced by a cached account login.
-    if (this.wechatRedirect.hasCallback()) return this.openConnect({} as AccountInfo, options);
+    if (this.hasWechatCallback()) return this.openConnect({} as AccountInfo, options);
+    // 未匹配本应用的回调仍在地址栏中，保留给所属实例，禁止误恢复旧账号。
+    if (typeof window !== "undefined" && WechatRedirect.hasReturnParams(new URL(window.location.href))) {
+      throw new WalletError("微信登录回调不匹配或已过期，请重新登录");
+    }
     this.pendingRememberLogin = null;
     if (options.rememberLogin === false) {
       throw new WalletError("此应用需要重新登录");
