@@ -457,6 +457,7 @@ function uploadFixture(call) {
   const types = load('common/types/types.ts');
   const utils = {
     getPeerIdString: () => 'peer',
+    mergeUInt8Arrays: (a, b) => new Uint8Array([...a, ...b]),
     uint32ToLittleEndianBytes: () => new Uint8Array(4),
     uint64ToLittleEndianBytes: () => new Uint8Array(8),
   };
@@ -464,14 +465,17 @@ function uploadFixture(call) {
     static encode() { return { finish: () => new Uint8Array() }; }
   }
   const pb = {
+    StoreFolderRequest: Request,
+    StoreFolderReply: { decode: status => ({ status, receivecount: 0 }) },
     StroeFileRequest: Request,
     StroeFileReply: { decode: status => ({ status, receivesize: 0 }) },
   };
   const client = load('implements/file/client.ts', {
+    '../../common/error': load('common/error.ts'),
     '../../common/types/types': types,
     '../../util/utils': utils,
     '../../proto/dcnet_proto': { dcnet: { pb } },
-    'grpc-libp2p-client': { Libp2pGrpcClient: class { Call = call; } },
+    'grpc-libp2p-client': { Libp2pGrpcClient: class { constructor(_, __, token) { this.token = token; } Call = call; } },
   });
   const { FileManager } = load('implements/file/manager.ts', {
     './client': client,
@@ -487,6 +491,16 @@ function uploadFixture(call) {
     { getBlockHeight: async () => 12 }, {},
     { getPubkeyRaw: () => new Uint8Array(32), sign: async () => new Uint8Array(64) },
   );
+  Object.assign(manager.connectedDc.client, {
+    peerAddr: 'addr', token: 'old',
+    async ClearToken() { this.token = ''; },
+    async GetToken() { return this.token = 'new'; },
+  });
+  Object.assign(manager.context, {
+    publicKey: { string: () => 'key' }, appInfo: { appId: 'host' }, connectedDc: manager.connectedDc,
+  });
+  manager.importFolder = async files => files[0];
+  manager.countDirectoryBlocks = async () => [1, 32];
   manager.isAccessPeerIdBinded = async () => true;
   manager._uploadLargeFileAdvanced = async () => 'cid';
   return manager;
@@ -538,3 +552,65 @@ test('an upload acknowledged before addFile returns succeeds', async () => {
   assert.deepEqual(await manager.addFile({ size: 1 }, '', s => events.push(s)), ['cid', null]);
   assert.deepEqual(events, [2, 0]);
 });
+
+test('consecutive folder uploads wait for terminal confirmation and release both streams', async () => {
+  const signals = [];
+  const transfers = [];
+  let confirm;
+  const manager = uploadFixture(async (_, __, ___, ____, data, source, end, fail, context) => {
+    signals.push(context.signal);
+    data(3);
+    data(3);
+    await new Promise(resolve => { confirm = () => { data(5); resolve(); }; });
+  });
+  manager.dc.createTransferStream = async (...args) => transfers.push(args[5].signal);
+  for (const cid of ['first', 'second']) {
+    const events = [];
+    let settled = false;
+    const result = manager.addFolder([cid], '', s => events.push(s)).then(value => {
+      settled = true;
+      return value;
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(settled, false);
+    assert.deepEqual(events, [2, 2]);
+    confirm();
+    assert.deepEqual(await result, [cid, null]);
+    assert.deepEqual(events, [2, 2, 0]);
+    assert.ok(signals.at(-1).aborted && transfers.at(-1).aborted);
+  }
+  assert.equal(transfers.length, 2);
+});
+
+test('second folder upload refreshes a rejected token only before admission', async () => {
+  const calls = [];
+  const manager = uploadFixture(async function (_, __, ___, ____, data, source, end, fail) {
+    calls.push(this.token);
+    if (calls.length === 2) return fail(new Error('invalid token'));
+    data(5);
+  });
+  assert.deepEqual(await manager.addFolder(['first'], '', () => {}), ['first', null]);
+  assert.deepEqual(await manager.addFolder(['second'], '', () => {}), ['second', null]);
+  assert.deepEqual(calls, ['old', 'old', 'new']);
+});
+
+for (const [name, replies, reason, expected] of [
+  ['busy', [], 'file transfer busy, retry later', /file transfer busy/],
+  ['pending', [], 'a newer file registration is already pending', /already pending/],
+  ['incomplete', [3], '', /未收到节点确认/],
+  ['late refusal', [3], 'invalid token', /invalid token/],
+  ['failed quota', [3, 10], '', /存储空间不足/],
+]) {
+  test('folder upload rejects without replay: ' + name, async () => {
+    let calls = 0;
+    const manager = uploadFixture(async (_, __, ___, ____, data, source, end, fail) => {
+      calls++;
+      replies.forEach(data);
+      if (reason) fail(new Error(reason));
+    });
+    const [cid, error] = await manager.addFolder(['folder'], '', () => {});
+    assert.equal(cid, null);
+    assert.match(error.message, expected);
+    assert.equal(calls, 1);
+  });
+}

@@ -584,59 +584,50 @@ export class FileManager {
       if (vaccount) {
         fileOptions.vaccount = vaccount;
       }
-      let client = this.connectedDc.client;
-      if (client === null) {
-        return ["", new Error("ErrConnectToAccountPeersFail")];
-      }
-
-      if (client.peerAddr === null) {
-        return ["", new Error("ErrConnectToAccountPeersFail")];
-      }
-      if (!this.context.publicKey) {
-        return [null, Errors.ErrPublicKeyIsNull];
-      }
-      if (client.token == "") {
-        await client.GetToken(
-          this.context.appInfo.appId || "",
-          this.context.publicKey.string(),
-          this.context.sign,
+      const client = this.connectedDc.client;
+      if (!client?.peerAddr) return [null, Errors.ErrNoDcPeerConnected];
+      const key = this.context.publicKey;
+      if (!key) return [null, Errors.ErrPublicKeyIsNull];
+      if (!client.token) {
+        const token = await client.GetToken(
+          this.context.appInfo.appId || "", key.string(), payload => this.context.sign(payload),
         );
+        if (!token) return [null, GErrors.FAIL_TO_GET_TOKEN];
       }
 
-      // Store folder on DC network
-      const fileClient = new FileClient(
-        this.connectedDc.client,
-        this.dcNodeClient,
-        this.context,
-      );
-
-      let resFlag = false;
-      let terminal = false;
-      let resError: Error | null = null;
-      void fileClient.storeFolder(
-        rootCID.toString(),
-        fileOptions,
-        (status, total, processed) => {
-          if (terminal) return;
-          terminal = status !== UploadStatus.UPLOADING;
-          resFlag = true;
-          updateTransmitCount(status, total, processed);
-        },
-        (error, status = UploadStatus.ERROR) => {
-          if (terminal) return;
-          resFlag = true;
-          resError = error;
-          terminal = true;
-          updateTransmitCount(status, fileOptions.fileCount, 0);
-        },
-      );
-      while (!resFlag) await sleep(100);
-      if (resError) return [null, resError];
-      if (terminal) return [finalCid, null];
-      //创建文件主动上报流
-      await this.createTransferStreamWithRetry(nodeAddr, BrowserType.File, finalCid);
-      if (resError) return [null, resError];
-      return [finalCid, null];
+      const fileClient = new FileClient(client, this.dcNodeClient, this.context);
+      const controller = new AbortController();
+      let transferring = false;
+      // StoreFolder starts the pull. Only the node's terminal reply confirms storage.
+      return await new Promise<[string | null, Error | null]>((resolve) => {
+        const report = (status: UploadStatus, total: number, processed: number, error?: Error) => {
+          if (controller.signal.aborted) return;
+          if (status !== UploadStatus.UPLOADING) {
+            controller.abort();
+            resolve(status === UploadStatus.OK
+              ? [finalCid, null]
+              : [null, error ?? new FileError("目录上传失败")]);
+          }
+          try {
+            updateTransmitCount(status, total, processed);
+          } catch (cause) {
+            console.warn("Folder progress callback failed", cause);
+          }
+          if (status === UploadStatus.UPLOADING && !transferring) {
+            transferring = true;
+            void this.createTransferStreamWithRetry(
+              nodeAddr, BrowserType.File, finalCid, 1, controller.signal,
+            ).catch(fail);
+          }
+        };
+        const fail = (cause: unknown, status = UploadStatus.ERROR) => {
+          const error = cause instanceof Error ? cause : new Error(String(cause));
+          report(status, fileCount, 0, error);
+        };
+        void fileClient.storeFolder(
+          finalCid, fileOptions, report, fail, controller.signal,
+        ).catch(fail);
+      });
     } catch (error) {
       console.warn("Folder upload failed:", error);
       return [null, error instanceof Error ? error : new Error(String(error))];

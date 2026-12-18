@@ -1,4 +1,5 @@
 import { Libp2pGrpcClient } from "grpc-libp2p-client";
+import { Errors } from "../../common/error";
 import type { Client } from "../../common/dcapi";
 import { dcnet } from "../../proto/dcnet_proto";
 import { Helia } from "helia";
@@ -135,7 +136,7 @@ export class FileClient {
    * Stores a folder on the DC network
    * @param id - CID of the folder to store
    * @param options - File options including signature, size, etc.
-   * @returns AsyncIterable that yields storage status updates
+   * Reports progress and the terminal result through callbacks.
    */
   async storeFolder(
     cid: string,
@@ -148,7 +149,8 @@ export class FileClient {
       vaccount?: any;
     },
     updateTransmitCount: (status: UploadStatus, total: number, progress: number) => void,
-    onErrorCallback?: (error: Error, status?: UploadStatus) => void
+    onErrorCallback: (error: Error, status?: UploadStatus) => void,
+    signal?: AbortSignal,
   ): Promise<void> {
     try {
       // Check client
@@ -176,31 +178,65 @@ export class FileClient {
 
       // Encode the message
       const messageBytes = dcnet.pb.StoreFolderRequest.encode(message).finish();
+      const { publicKey, userInfo, appInfo } = this.context;
+      const appId = appInfo.appId;
+      const peer = this.client.peerAddr;
+      const assertSession = () => {
+        if (!publicKey || this.context.publicKey !== publicKey || this.context.userInfo !== userInfo ||
+            this.context.appInfo.appId !== appId || this.context.connectedDc.client !== this.client ||
+            this.client.peerAddr !== peer || signal?.aborted) {
+          throw Errors.NO_USER_INFO;
+        }
+      };
+      let received = false;
       let terminal = false;
       const onDataCallback = (payload: Uint8Array) => {
         if (terminal) return;
+        received = true;
         const reply = dcnet.pb.StoreFolderReply.decode(payload);
         const [status, error] = uploadReply(reply.status);
         terminal = status !== UploadStatus.UPLOADING;
-        if (error) onErrorCallback?.(error, status);
-        updateTransmitCount?.(status, options.fileCount, reply.receivecount);
+        if (error) onErrorCallback(error, status);
+        else updateTransmitCount(status, options.fileCount, reply.receivecount);
       };
 
-      const grpcClient = new Libp2pGrpcClient(
-        this.client.p2pNode,
-        this.client.peerAddr,
-        this.client.token,
-        this.client.protocol
-      );
+      const send = async (token: string) => {
+        const grpcClient = new Libp2pGrpcClient(
+          this.client.p2pNode!, peer, token, this.client.protocol,
+        );
+        // Call can resolve after reporting a gRPC rejection via its error callback.
+        let failure: Error | undefined;
+        await grpcClient.Call(
+          "/dcnet.pb.Service/StoreFolder", messageBytes, 100000, "server-streaming",
+          onDataCallback, undefined, undefined,
+          cause => {
+            failure = cause instanceof Error ? cause : new Error(String(cause));
+          },
+          { signal },
+        );
+        if (!terminal && failure) throw failure;
+        if (!terminal) throw new Error("目录上传流提前结束，未收到节点确认");
+      };
 
-      await grpcClient.Call(
-        "/dcnet.pb.Service/StoreFolder",
-        messageBytes,
-        100000,
-        "server-streaming",
-        onDataCallback,
-      );
-      if (!terminal) throw new Error("目录上传流提前结束，未收到节点确认");
+      const sentToken = this.client.token;
+      try {
+        await send(sentToken);
+      } catch (error) {
+        // Only an explicit pre-admission token rejection is safe to replay.
+        if (received || !(error instanceof Error) || error.message.trim() !== Errors.INVALID_TOKEN.message) {
+          throw error;
+        }
+        assertSession();
+        if (this.client.token === sentToken) await this.client.ClearToken();
+        assertSession();
+        const token = await this.client.GetToken(appId, publicKey!.string(), async payload => {
+          assertSession();
+          return this.context.sign(payload);
+        });
+        assertSession();
+        if (!token || token === sentToken || token !== this.client.token) throw Errors.INVALID_TOKEN;
+        await send(token);
+      }
     } catch (err) {
       onErrorCallback?.(err instanceof Error ? err : new Error(String(err)));
     }
