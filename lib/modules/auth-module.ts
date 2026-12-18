@@ -9,7 +9,7 @@ import { createLogger } from "../util/logger";
 import { getPeerIdString, isBase32, sleep } from "../util/utils";
 import { Ed25519PrivKey, Ed25519PubKey } from "../common/dc-key/ed25519";
 import { Errors } from "../common/error";
-import { loginWalletAddress } from "../common/wallet-address";
+import { loginAccountInfo, loginWalletAddress } from "../common/wallet-address";
 import {
   dc_protocol,
   isIframeOpen,
@@ -51,6 +51,7 @@ export class AuthModule implements DCModule, IAuthOperations {
   private tokenTask: symbol | null = null;
   private unavailableConnections = new Set<DCConnectInfo>();
   private walletManager!: WalletManager;
+  private loginGeneration = 0;
   private wechatStartup?: {
     appId: string;
     result: Promise<[Account | null, Error | null]>;
@@ -91,20 +92,42 @@ export class AuthModule implements DCModule, IAuthOperations {
    * 关闭认证模块
    */
   async shutdown(): Promise<void> {
+    this.loginGeneration++;
+    this.loginInfoRequest = undefined;
     this.wechatStartup = undefined;
     // 停止Token维护任务
     this.stopTokenKeepValidTask();
     this.initialized = false;
   }
 
+  // 退出或切换应用后，旧请求不能再提交登录结果。
+  private loginGuard(): () => void {
+    const generation = this.loginGeneration;
+    const appId = this.context?.appInfo?.appId;
+    return () => {
+      if (generation !== this.loginGeneration || appId !== this.context?.appInfo?.appId) {
+        throw new Error("登录状态已变更，请重新登录");
+      }
+    };
+  }
+
+  private withLoginPreference(options: WalletLoginOptions): WalletLoginOptions {
+    const appId = this.context?.appInfo?.appId;
+    if (appId && options.rememberLogin === undefined) {
+      try {
+        if (localStorage.getItem(`dc_auto_login_pref_${appId}`) === "0") {
+          return { ...options, rememberLogin: false };
+        }
+      } catch { /* 禁用存储时沿用调用参数。 */ }
+    }
+    return options;
+  }
+
   private prepareWalletLogin(account: Account, options: WalletLoginOptions): void {
     const address = loginWalletAddress(account);
     if (options.requireEvmAddress && !address) throw Errors.INVALID_WALLET_ADDRESS;
-    // Discard conflicting metadata without removing unrelated login options.
-    if (account.nftAccount && account.accountInfo &&
-        (account.accountInfo.nftAccount !== account.nftAccount || (!address && !!account.accountInfo.account))) {
-      delete account.accountInfo;
-    }
+    account.accountInfo = loginAccountInfo(account, address);
+    if (!account.nftAccount && account.accountInfo) account.nftAccount = account.accountInfo.nftAccount;
     // Older wallet bridges omit this field. An explicit empty string tells
     // confirmWalletLogin to clear the saved password-login preference.
     if (address || typeof account.ethAccount === "string") account.ethAccount = address;
@@ -118,31 +141,66 @@ export class AuthModule implements DCModule, IAuthOperations {
     accountInfo: AccountInfo = {} as AccountInfo,
     options: WalletLoginOptions = {},
   ): Promise<Account> {
+    const checkLogin = this.loginGuard();
     await this.assertInitialized();
+    checkLogin();
     if (!this.context.connectedDc?.client) throw new Error("dcClient is null");
+    options = this.withLoginPreference(options);
     const account = await this.walletManager.openConnect(accountInfo, options);
-    return this.completeWalletLogin(account, options);
+    return this.completeWalletLogin(account, options, checkLogin);
+  }
+
+  // 旧版 DApp 在 dc.init() 返回后根据此标记决定是否调用 getLoginInfo()。
+  // 只同步会话标记，自动登录偏好仍由 DApp 管理。
+  private setLoginSessionMarker(enabled: boolean): void {
+    const appId = this.context.appInfo?.appId;
+    if (!appId) return;
+    const key = `dc_auto_login_session_${appId}`;
+    try {
+      if (enabled) localStorage.setItem(key, "1");
+      else localStorage.removeItem(key);
+    } catch {
+      // 禁用本地存储时仍允许当前页面登录。
+    }
   }
 
   // 微信回跳和手动登录共用同一套账户、订阅和令牌处理。
-  private async completeWalletLogin(account: Account, options: WalletLoginOptions): Promise<Account> {
+  private async completeWalletLogin(account: Account, options: WalletLoginOptions, checkLogin: () => void): Promise<Account> {
+    checkLogin();
+    const { privateKey, publicKey: previousKey, ethAddress } = this.context;
+    let publicKey: Ed25519PubKey | undefined;
     try {
       this.prepareWalletLogin(account, options);
-      const publicKey = new Ed25519PubKey(account.appAccount);
+      publicKey = new Ed25519PubKey(account.appAccount);
       const storageStatus = await this.checkStorageLogin(publicKey.toString());
-      if (storageStatus === "grace") this.context.dbThreadId = "";
+      checkLogin();
       this.context.privateKey = null;
       this.context.publicKey = publicKey;
       account.account = publicKey.string();
       this.context.ethAddress = account.ethAccount || "";
       await this.getUserToken(publicKey.string());
+      checkLogin();
       await this.walletManager.confirmWalletLogin(account);
-      this.context.accountInfo = account.accountInfo ?? {} as AccountInfo;
+      checkLogin();
       if (storageStatus === "active") await this.checkSpaceAfterLoginSafely(publicKey.toString());
-      if (storageStatus === "grace") void this.renewStoragePlan();
+      checkLogin();
+      this.context.accountInfo = account.accountInfo ?? {} as AccountInfo;
+      if (storageStatus === "grace") {
+        this.context.dbThreadId = "";
+        void this.renewStoragePlan();
+      }
       this.startDcPeerTokenKeepValidTask();
+      const hasAccount = !!(account.nftAccount || account.accountInfo?.nftAccount);
+      this.setLoginSessionMarker(hasAccount && options.rememberLogin !== false && account.loginRemembered !== false);
       return account;
     } catch (error) {
+      // 取令牌时会临时切换签名身份。退出或其他登录已替换公钥时不能覆盖新状态。
+      if (publicKey && this.context.publicKey === publicKey) {
+        this.context.privateKey = privateKey;
+        this.context.publicKey = previousKey;
+        this.context.ethAddress = ethAddress;
+      }
+      checkLogin();
       if (account.loginRemembered) {
         await this.walletManager.rollbackWalletLogin(account).catch(() => logger.warn("撤销本次钱包登录保存失败"));
       }
@@ -153,16 +211,10 @@ export class AuthModule implements DCModule, IAuthOperations {
   /** @internal 仅在初始化时继续当前应用已接收的微信授权。 */
   async resumeWechatLogin(): Promise<void> {
     if (this.wechatStartup || !this.walletManager?.hasWechatCallback()) return;
-    const { appInfo, privateKey, publicKey, ethAddress } = this.context;
+    const { appInfo } = this.context;
     const result = this.getLoginInfo();
     this.wechatStartup = { appId: appInfo.appId, result };
-    // 令牌申请失败时恢复初始化的临时身份，原登录入口仍能收到错误。
-    const [, error] = await result;
-    if (error && this.wechatStartup?.result === result && !this.context.userInfo) {
-      this.context.privateKey = privateKey;
-      this.context.publicKey = publicKey;
-      this.context.ethAddress = ethAddress;
-    }
+    await result;
   }
 
   // 兼容初始化后调用任一登录入口的 DApp，避免二次授权或读取其他缓存账号。
@@ -173,9 +225,10 @@ export class AuthModule implements DCModule, IAuthOperations {
     if (startup.appId !== this.context.appInfo.appId || (account && this.context.userInfo !== account)) {
       return [null, new Error("登录状态已变更，请重新登录")];
     }
+    if (options.rememberLogin === false && account) this.setLoginSessionMarker(false);
     if (options.rememberLogin === false && account?.loginRemembered) {
       try {
-        await this.walletManager.setRememberLogin(false);
+        await this.setRememberLogin(false);
         account.loginRemembered = false;
       } catch (reason) {
         return [null, reason instanceof Error ? reason : new Error(String(reason))];
@@ -189,15 +242,21 @@ export class AuthModule implements DCModule, IAuthOperations {
   }
 
   private async restoreWalletLogin(options: WalletLoginOptions): Promise<Account> {
+    const checkLogin = this.loginGuard();
     await this.assertInitialized();
+    checkLogin();
     if (!this.context.connectedDc?.client) throw new Error("dcClient is null");
+    // 旧钱包可能不返回 loginRemembered，回跳时仍需遵守授权前的选择。
+    if (this.walletManager.hasWechatCallback()) options = this.walletManager.resolveLoginOptions(options);
     const account = await this.walletManager.getLoginInfo(options);
-    await this.completeWalletLogin(account, options);
+    await this.completeWalletLogin(account, options, checkLogin);
+    checkLogin();
     this.context.userInfo = account;
     return account;
   }
 
   async getLoginInfo(options: WalletLoginOptions = {}): Promise<[Account | null, Error | null]> {
+    options = this.withLoginPreference(options);
     if (this.wechatStartup) return this.consumeWechatLogin(options);
     // 回调只能消费一次。并发的启动请求共享整个登录流程，包括失败结果。
     const appId = this.context?.appInfo?.appId;
@@ -339,10 +398,12 @@ export class AuthModule implements DCModule, IAuthOperations {
    * @returns [账户信息, 错误信息]
    */
   async accountLoginWithWallet(options: WalletLoginOptions = {}): Promise<[Account | null, Error | null]> {
-    if (this.wechatStartup) return this.consumeWechatLogin(options);
-    const requestedOptions = { ...options };
+    const requestedOptions = this.withLoginPreference({ ...options });
+    if (this.wechatStartup) return this.consumeWechatLogin(requestedOptions);
+    const checkLogin = this.loginGuard();
     try {
       await this.assertInitialized();
+      checkLogin();
       const loginOptions = this.walletManager.resolveLoginOptions(requestedOptions);
       let nAccountInfo = null;
       // 钱包可按上次登录方式提示解锁，但不能因此重新开启调用方关闭的账号缓存。
@@ -350,12 +411,14 @@ export class AuthModule implements DCModule, IAuthOperations {
         loginOptions.needQuickPassword !== false && loginOptions.rememberLogin !== false;
       if (useSavedAccount && isIframeOpen()) {
         const currentAccount = await getData(store_account, "currentAccount");
+        checkLogin();
         nAccountInfo =
           currentAccount && currentAccount.value
             ? currentAccount.value
             : undefined;
       }
       const account = await this.accountLoginWithWalletCall(nAccountInfo, loginOptions);
+      checkLogin();
       if (useSavedAccount && account?.accountInfo?.nftAccount) {
         updateData(store_account, {
           key: "currentAccount",
@@ -370,13 +433,20 @@ export class AuthModule implements DCModule, IAuthOperations {
   }
 
   async setRememberLogin(enabled: boolean): Promise<void> {
+    const checkLogin = this.loginGuard();
     await this.assertInitialized();
+    checkLogin();
     await this.walletManager.setRememberLogin(enabled);
+    checkLogin();
+    this.setLoginSessionMarker(enabled);
   }
 
   async exitLogin(): Promise<void> {
+    this.loginGeneration++;
+    this.loginInfoRequest = undefined;
     this.wechatStartup = undefined;
     this.stopTokenKeepValidTask();
+    this.setLoginSessionMarker(false);
     await this.walletManager.exitLogin();
   }
 

@@ -28,7 +28,13 @@ function setup(failure) {
   const key = { publicKey, sign: () => new Uint8Array() };
   const account = { nftAccount: 'test-nft', appAccount: publicKey.raw };
   const failureError = new Error(failure === 'space' ? 'no userdata in peer' : `${failure} failed`);
+  state.storage = new Map();
   const dependencies = {
+    localStorage: {
+      getItem: key => state.storage.get(key) ?? null,
+      setItem: (key, value) => state.storage.set(key, value),
+      removeItem: key => state.storage.delete(key),
+    },
     ...subscriptionExports,
     ...walletExports,
     CoreModuleName: { AUTH: 'auth' },
@@ -89,6 +95,7 @@ function setup(failure) {
   };
   auth.assertInitialized = () => {};
   auth.walletManager = {
+    hasWechatCallback: () => false,
     confirmWalletLogin: async () => { state.confirmedAfterTokens = state.tokens; },
     resolveLoginOptions: options => ({ ...(state.resumedOptions || options) }),
     openConnect: async () => { if (failure === 'wallet') throw failureError; return { ...account }; },
@@ -396,7 +403,7 @@ const dcFile = new URL('../../lib/dc.ts', import.meta.url);
 const dcSource = ts.createSourceFile(dcFile.pathname, readFileSync(dcFile, 'utf8'), ts.ScriptTarget.Latest, true);
 const dcClass = dcSource.statements.find(s => ts.isClassDeclaration(s) && s.name?.text === 'DC');
 const initMethods = dcClass.members.filter(member =>
-  ['init', 'initializeDC', 'exit'].includes(member.name?.getText(dcSource))
+  ['init', 'initializeDC', 'setAccountInfo', 'exit'].includes(member.name?.getText(dcSource))
 ).map(member => member.getText(dcSource));
 const initCode = ts.transpileModule('class DC {' + initMethods.join('\n') + '}', {
   compilerOptions: { target: ts.ScriptTarget.ES2020 },
@@ -460,9 +467,145 @@ for (const method of ['getLoginInfo', 'accountLoginWithWallet']) {
   });
 }
 
+test('first WeChat return lets legacy DApps restore the account immediately after init', async () => {
+  for (const appId of ['sample-one', 'sample-two']) {
+    const { dc, auth, state } = setupInit();
+    dc.appInfo.appId = appId;
+    const key = 'dc_auto_login_session_' + appId;
+    state.storage.set('dc_auto_login_session_other', '1');
+    assert.equal(await dc.init(), true);
+    assert.equal(state.storage.get(key), '1');
+    const [account, error] = await auth.getLoginInfo();
+    assert.ifError(error);
+    assert.equal(account.nftAccount, 'test-nft');
+    assert.equal(state.lookups, 1);
+    await dc.exit();
+    assert.deepEqual([...state.storage], [['dc_auto_login_session_other', '1']]);
+  }
+});
+
+for (const method of ['accountLoginWithWallet', 'getLoginInfo']) {
+  test(method + ' cannot re-create a session after logout or a change of app', async () => {
+    for (const change of ['exit', 'switch']) {
+      const { dc, auth, state } = setupInit(false);
+      await dc.init();
+      const reached = Promise.withResolvers();
+      const resume = Promise.withResolvers();
+      auth.getUserToken = () => { reached.resolve(); return resume.promise; };
+      const login = auth[method]();
+      await reached.promise;
+      if (change === 'exit') await dc.exit();
+      else dc.appInfo = { appId: 'next-app' };
+      resume.resolve();
+      const [account, error] = await login;
+      assert.equal(account, null);
+      assert.match(error.message, /登录状态已变更/);
+      assert.ok(!dc.userInfo);
+      assert.equal(dc.publicKey, change === 'exit' ? undefined : 'guest');
+      assert.equal(state.storage.size, 0);
+      assert.equal(state.maintenance, 0);
+    }
+  });
+}
+
+test('legacy auto-login opt-out reaches the wallet on login and WeChat return', async () => {
+  for (const callback of [true, false]) {
+    const { dc, auth, state } = setupInit(callback);
+    state.storage.set('dc_auto_login_pref_dclogin', '0');
+    const method = callback ? 'getLoginInfo' : 'openConnect';
+    const original = auth.walletManager[method];
+    let requested;
+    auth.walletManager[method] = async (...args) => {
+      requested = args.at(-1).rememberLogin;
+      return original(...args);
+    };
+    await dc.init();
+    assert.ifError((await auth.accountLoginWithWallet())[1]);
+    assert.equal(requested, false);
+    assert.deepEqual([...state.storage], [['dc_auto_login_pref_dclogin', '0']]);
+  }
+});
+
+test('explicit rememberLogin overrides a legacy preference without changing it', async () => {
+  const { auth, storage } = setup();
+  storage.set('dc_auto_login_pref_dclogin', '0');
+  const connect = auth.walletManager.openConnect;
+  auth.walletManager.openConnect = async (info, options) => {
+    assert.equal(options.rememberLogin, true);
+    return connect(info, options);
+  };
+  assert.ifError((await auth.accountLoginWithWallet({ rememberLogin: true }))[1]);
+  assert.equal(storage.get('dc_auto_login_pref_dclogin'), '0');
+  assert.equal(storage.get('dc_auto_login_session_dclogin'), '1');
+});
+
+test('a late remember setting cannot put the session marker back after exit', async () => {
+  const { dc, auth, state } = setupInit();
+  await dc.init();
+  const reached = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  auth.walletManager.setRememberLogin = () => { reached.resolve(); return resume.promise; };
+  const setting = auth.setRememberLogin(true);
+  await reached.promise;
+  await dc.exit();
+  resume.resolve();
+  await assert.rejects(setting, /登录状态已变更/);
+  assert.equal(state.storage.size, 0);
+});
+
+test('failed token requests keep the previous identity on a manual login', async () => {
+  const { auth, storage } = setup('token');
+  const guest = { privateKey: {}, publicKey: {}, ethAddress: '' };
+  Object.assign(auth.context, guest);
+  const [, error] = await auth.accountLoginWithWallet();
+  assert.ok(error);
+  for (const key of Object.keys(guest)) assert.equal(auth.context[key], guest[key]);
+  assert.equal(storage.size, 0);
+});
+
+test('wallet login and remember settings sync only the session marker', async () => {
+  const { auth, storage } = setup();
+  const key = 'dc_auto_login_session_dclogin';
+  storage.set('dc_auto_login_pref_other', '0');
+  auth.walletManager.setRememberLogin = async () => {};
+  assert.ifError((await auth.accountLoginWithWallet())[1]);
+  assert.equal(storage.get(key), '1');
+  await auth.setRememberLogin(false);
+  assert.equal(storage.has(key), false);
+  await auth.setRememberLogin(true);
+  assert.equal(storage.get(key), '1');
+  assert.ifError((await auth.accountLoginWithWallet({ rememberLogin: false }))[1]);
+  assert.deepEqual([...storage], [['dc_auto_login_pref_other', '0']]);
+});
+
+test('a WeChat opt-out survives navigation even with an older wallet bridge', async () => {
+  const { dc, state } = setupInit();
+  state.resumedOptions = { rememberLogin: false };
+  assert.equal(await dc.init(), true);
+  assert.equal(dc.userInfo.nftAccount, 'test-nft');
+  assert.equal(state.storage.size, 0);
+});
+
+test('a failed wallet save does not advertise a restorable session', async () => {
+  const { auth, storage } = setup();
+  const connect = auth.walletManager.openConnect;
+  auth.walletManager.openConnect = async () => ({ ...await connect(), loginRemembered: false });
+  assert.ifError((await auth.accountLoginWithWallet())[1]);
+  assert.equal(storage.size, 0);
+});
+
+test('blocked storage does not break WeChat login or logout', async () => {
+  const { dc, state } = setupInit();
+  state.storage.get = state.storage.set = state.storage.delete = () => { throw new Error('blocked'); };
+  assert.equal(await dc.init(), true);
+  assert.equal(dc.userInfo.nftAccount, 'test-nft');
+  await dc.exit();
+});
+
 test('DC.init does not look up a saved account on an ordinary visit', async () => {
   const { dc, state } = setupInit(false);
   assert.equal(await dc.init(), true);
+  assert.equal(state.storage.size, 0);
   assert.equal(state.lookups, 0);
   assert.equal(dc.publicKey, 'guest');
 });
@@ -479,6 +622,7 @@ test('logout discards an unread startup login', async () => {
 test('a failed WeChat token request restores the temporary identity and preserves the error', async () => {
   const { dc, auth, state } = setupInit(true, 'token');
   assert.equal(await dc.init(), true);
+  assert.equal(state.storage.size, 0);
   assert.equal(dc.publicKey, 'guest');
   assert.equal(dc.privateKey.publicKey, 'guest');
   assert.deepEqual(await auth.getLoginInfo(), [null, state.failureError]);
@@ -494,6 +638,7 @@ test('an opt-out after initialization removes the remembered login without anoth
   assert.equal(error, null);
   assert.deepEqual(toggles, [false]);
   assert.equal(account.loginRemembered, false);
+  assert.equal(state.storage.size, 0);
   assert.equal(state.lookups, 1);
 });
 
@@ -507,6 +652,83 @@ test('strict address checks cannot reuse a concurrent unrestricted restore', asy
   assert.ok(strict[1]);
 });
 
+const appKey = Uint8Array.from({ length: 32 }, (_, i) => i + 1);
+const appHex = '0x' + Buffer.from(appKey).toString('hex');
+
+for (const mode of ['phone', 'wechat', 'refresh']) {
+  test(mode + ' keeps the NFT account in both the login result and the DApp profile', async () => {
+    const { dc, auth, state } = setupInit(mode === 'wechat');
+    const profile = { nftAccount: 'current', name: 'display name', account: appHex, type: 'DCT' };
+    auth.walletManager.getLoginInfo = auth.walletManager.openConnect = async () => ({
+      appAccount: appKey, nftAccount: 'current', ethAccount: '',
+      ...(mode === 'refresh' ? {} : { accountInfo: profile }),
+    });
+    await dc.init();
+    const [user, error] = mode === 'phone'
+      ? await auth.accountLoginWithWallet({ loginMethod: 'phone' })
+      : await auth.getLoginInfo();
+    assert.ifError(error);
+    assert.equal(user.nftAccount, 'current');
+    assert.equal(user.accountInfo, dc.accountInfo);
+    dc.setAccountInfo(user);
+    assert.equal(dc.accountInfo, user.accountInfo);
+    assert.equal(dc.accountInfo.nftAccount, 'current');
+    assert.equal(dc.accountInfo.account, appHex);
+    assert.equal(dc.accountInfo.name, mode === 'refresh' ? 'current' : 'display name');
+    assert.equal(user.account, 'app-public');
+    assert.equal(dc.ethAddress, '');
+    assert.equal(state.storage.get('dc_auto_login_session_dclogin'), '1');
+    assert.equal(state.tokens, 1);
+    const explicit = { ...dc.accountInfo, name: 'updated' };
+    dc.setAccountInfo(explicit);
+    assert.equal(dc.accountInfo, explicit);
+  });
+}
+
+test('restored EVM profiles keep their wallet address separate from the application key', async () => {
+  const { auth } = setup();
+  const ethAccount = '0x' + 'ab'.repeat(20);
+  auth.walletManager.getLoginInfo = async () => ({
+    appAccount: appKey, nftAccount: 'current', ethAccount,
+  });
+  const [user, error] = await auth.getLoginInfo({ requireEvmAddress: true });
+  assert.ifError(error);
+  assert.equal(user.accountInfo.account, ethAccount);
+  assert.equal(user.accountInfo.nftAccount, 'current');
+  assert.equal(auth.context.ethAddress, ethAccount);
+  assert.equal(user.account, 'app-public');
+});
+
+test('mismatched metadata cannot supply a profile for another account', async () => {
+  for (const info of [
+    { nftAccount: 'other', account: appHex },
+    { nftAccount: 'current', account: '0x' + '33'.repeat(32) },
+    { nftAccount: 'current', account: '0x1234' },
+  ]) {
+    const { auth } = setup();
+    auth.walletManager.openConnect = async () => ({
+      appAccount: appKey, nftAccount: 'current', ethAccount: '', accountInfo: { ...info, name: 'wrong' },
+    });
+    const [user, error] = await auth.accountLoginWithWallet();
+    assert.ifError(error);
+    assert.equal(user.accountInfo.nftAccount, 'current');
+    assert.equal(user.accountInfo.account, appHex);
+    assert.notEqual(user.accountInfo.name, 'wrong');
+    assert.equal(user.ethAccount, '');
+  }
+});
+
+test('the application key never satisfies a required EVM address', async () => {
+  const { auth, storage } = setup();
+  auth.walletManager.getLoginInfo = async () => ({
+    appAccount: appKey, nftAccount: 'current', ethAccount: '',
+    accountInfo: { nftAccount: 'current', account: appHex },
+  });
+  const [, error] = await auth.getLoginInfo({ requireEvmAddress: true });
+  assert.equal(error.code, 'INVALID_WALLET_ADDRESS');
+  assert.equal(storage.size, 0);
+});
+
 test('an old bridge omitting ethAccount clears stale addresses without changing login preference', async () => {
   const { auth } = setup();
   auth.context.ethAddress = '0x' + 'ab'.repeat(20);
@@ -517,7 +739,8 @@ test('an old bridge omitting ethAccount clears stale addresses without changing 
   const [, error] = await auth.getLoginInfo();
   assert.ifError(error);
   assert.equal(auth.context.ethAddress, '');
-  assert.deepEqual(auth.context.accountInfo, {});
+  assert.equal(auth.context.accountInfo.nftAccount, 'test-nft');
+  assert.ok(!auth.context.accountInfo.account);
 });
 
 for (const method of ['getLoginInfo', 'accountLoginWithWallet']) {
