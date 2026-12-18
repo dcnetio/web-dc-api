@@ -1,4 +1,4 @@
-import type { Account } from "./types/types";
+import type { Account, AccountInfo } from "./types/types";
 
 // Accept a missing prefix, but never pad or truncate a storage public key.
 export function walletAddress(value: unknown): string {
@@ -16,4 +16,22 @@ export function loginWalletAddress(login: Account): string {
   const fallback = walletAddress(info.account);
   if (address && fallback && address.toLowerCase() !== fallback.toLowerCase()) return "";
   return address || fallback;
+}
+
+// 微信和手机号登录的 account 是 32 字节应用公钥，不能用于 EVM 签名。
+// 静默恢复时钱包可能只返回顶层账号和公钥，不能复用上一次的资料。
+export function loginAccountInfo(login: Account, evmAddress: string): AccountInfo | undefined {
+  const info = login.accountInfo;
+  const appAddress = login.appAccount?.length === 32
+    ? "0x" + Array.from(login.appAccount, byte => byte.toString(16).padStart(2, "0")).join("")
+    : "";
+  const address = evmAddress || (!login.ethAccount ? appAddress : "");
+  if (info?.nftAccount && (!login.nftAccount || login.nftAccount === info.nftAccount)) {
+    const matches = evmAddress
+      ? walletAddress(info.account).toLowerCase() === evmAddress.toLowerCase()
+      : !!appAddress && typeof info.account === "string" && info.account.toLowerCase() === appAddress;
+    if (!info.account || matches) return info;
+  }
+  if (!login.nftAccount) return undefined;
+  return { nftAccount: login.nftAccount, name: login.nftAccount, account: address } as AccountInfo;
 }

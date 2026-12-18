@@ -327,7 +327,11 @@ export class DC implements DCContext {
   }
 
   setAccountInfo(accountInfo: AccountInfo): void {
-    this.accountInfo = accountInfo;
+    // 旧版 DApp 会把 getLoginInfo() 的整个结果传回。顶层 account 是存储公钥，
+    // 当前登录的展示资料和钱包地址保存在已校验的 accountInfo 中。
+    this.accountInfo = this.userInfo?.accountInfo && Object.is(accountInfo, this.userInfo)
+      ? this.userInfo.accountInfo
+      : accountInfo;
   }
 
   async Bc_GetStoragePrices(): Promise<unknown[]> {
