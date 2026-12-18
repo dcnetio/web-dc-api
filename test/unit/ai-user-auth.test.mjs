@@ -56,7 +56,8 @@ test("empty usage replicas do not hide accumulated all credits", async () => {
   manager.context = { publicKey: {} };
   const empty = { usageServices: {}, planUsage: {} };
   const used = { usageServices: { "": { used: 3 } }, planUsage: { "0:0": { used: 3 } } };
-  for (const [replies, expected] of [[[empty, used], used], [[empty, empty], empty], [[null, used], used]]) {
+  const history = { ...empty, usageByGrant: { "all:0:0": { "": { used: 3 } }, "personal:0:0": { "": { used: 2 } } } };
+  for (const [replies, expected] of [[[empty, history], history], [[history, empty], history], [[empty, used], used], [[empty, empty], empty], [[null, used], used]]) {
     manager.dc = { connectToUserAllDcPeers: async () => replies.map(data => ({ peerAddr: "local", reply: JSON.stringify(data) })) };
     assert.deepEqual(await manager.GetUserOwnAIProxyUsage("app", "author", "ai"), [expected, null]);
   }

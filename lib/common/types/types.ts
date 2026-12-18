@@ -135,6 +135,8 @@ export interface AIServiceUsage {
 
 export interface AIProxyUsageResult {
   usageServices: Record<string, AIServiceUsage>;
+  /** 按 all:No:Exp 或 personal:No:Exp 区分来源，内层与 usageServices 相同。 */
+  usageByGrant?: Record<string, Record<string, AIServiceUsage>>;
   /** 按 No:Exp 统计，all 的 No 为 0。兼容旧节点仅提供 No。 */
   planUsage?: Record<string, AIServiceUsage>;
 }

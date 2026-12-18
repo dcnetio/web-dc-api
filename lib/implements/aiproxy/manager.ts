@@ -774,8 +774,11 @@ export class AIProxyManager {
         const usage: AIProxyUsageResult = "usageServices" in parsed
           ? { usageServices: parsed.usageServices ?? {}, planUsage: parsed.planUsage ?? {} }
           : { usageServices: parsed };
+        if (parsed.usageByGrant && typeof parsed.usageByGrant === "object" && !Array.isArray(parsed.usageByGrant)) {
+          usage.usageByGrant = parsed.usageByGrant;
+        }
         // 新备份节点可能尚未收到用量。空结果仅作兜底，不能遮住其他节点的累计记录。
-        if (Object.keys(usage.usageServices).length || Object.keys(usage.planUsage ?? {}).length) {
+        if (Object.keys(usage.usageServices).length || Object.keys(usage.planUsage ?? {}).length || Object.keys(usage.usageByGrant ?? {}).length) {
           return [usage, null];
         }
         empty ??= usage;
