@@ -741,7 +741,7 @@ export class AIProxyManager {
     }
 
     let lastError: Error | null = null;
-    let usageInfo: any = null;
+    let empty: AIProxyUsageResult | null = null;
 
     for (const client of clients) {
       if (!client || !client.peerAddr) continue;
@@ -766,38 +766,25 @@ export class AIProxyManager {
           continue;
         }
 
-        usageInfo = info;
-        break; // Stop after first successful response
+        if (!info) continue;
+        const parsed = JSON.parse(this.extractLikelyJSON(info));
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("Invalid AI usage response");
+        }
+        const usage: AIProxyUsageResult = "usageServices" in parsed
+          ? { usageServices: parsed.usageServices ?? {}, planUsage: parsed.planUsage ?? {} }
+          : { usageServices: parsed };
+        // 新备份节点可能尚未收到用量。空结果仅作兜底，不能遮住其他节点的累计记录。
+        if (Object.keys(usage.usageServices).length || Object.keys(usage.planUsage ?? {}).length) {
+          return [usage, null];
+        }
+        empty ??= usage;
       } catch (err: any) {
         lastError = err instanceof Error ? err : new Error(String(err));
       }
     }
-
-    if (!usageInfo) {
-      return [null, lastError || new Error("ErrConnectToAccountPeersFail")];
-    }
-
-    try {
-      const parsed = JSON.parse(this.extractLikelyJSON(usageInfo));
-      if (parsed && typeof parsed === "object" && "usageServices" in parsed) {
-        return [
-          {
-            usageServices: parsed.usageServices ?? {},
-            planUsage: parsed.planUsage ?? {},
-          },
-          null,
-        ];
-      }
-      if (parsed && typeof parsed === "object") {
-        return [
-          { usageServices: parsed as Record<string, AIServiceUsage> },
-          null,
-        ];
-      }
-      return [{ usageServices: {} }, null];
-    } catch (err: any) {
-      return [null, err];
-    }
+    if (empty) return [empty, null];
+    return [null, lastError || new Error("ErrConnectToAccountPeersFail")];
   }
 
   //AI相关代理的调用,包括代理与AI的通信或者与MCPServer的通信
@@ -938,6 +925,7 @@ export class AIProxyManager {
     // 只有 "all" 通配权限。继续尝试其余节点，优先返回有个人订阅的节点的结果；
     // 若所有节点均返回通配权限，才使用该回退结果。
     let allPermFallback: UserAIProxyAuthResult | null = null;
+    let missingAuth = false;
 
     for (const client of clients) {
       if (!client.peerAddr) continue;
@@ -958,7 +946,9 @@ export class AIProxyManager {
         }
 
         if (!authInfo) {
-          return [{ authConfig: [] }, null];
+          // 空响应可能来自尚未同步的节点。显式拒绝由节点返回 JSON []。
+          missingAuth = true;
+          continue;
         }
 
         const parsed = JSON.parse(authInfo);
@@ -974,11 +964,10 @@ export class AIProxyManager {
             const innerRaw = parsed.authConfig;
             let innerCfg: ProxyCallConfig[] = [];
             if (innerRaw) {
-              try {
-                const inner = JSON.parse(innerRaw);
-                innerCfg = Array.isArray(inner) ? inner : [inner as ProxyCallConfig];
-              } catch {
-                innerCfg = [];
+              const inner = JSON.parse(innerRaw);
+              innerCfg = Array.isArray(inner) ? inner : [inner];
+              if (innerCfg.some(item => !item || typeof item !== "object" || Array.isArray(item))) {
+                throw new Error("Invalid all authorization");
               }
             }
             allPermFallback = { authConfig: innerCfg, isAllPermission: true };
@@ -987,11 +976,9 @@ export class AIProxyManager {
         }
         // Exp=0 表示永不过期（"all"通配权限条目或永久套餐均可能为 0），
         // 不能用 !parsed.Exp 来判断无效；只有对象完全缺少任何配置字段时才视为无效。
-        const hasConfigFields =
-          parsed.Exp != null ||
-          parsed.Tlim != null ||
-          parsed.Dlim != null ||
-          typeof parsed.No === "number";
+        const hasConfigFields = Object.keys(parsed).some((key) =>
+          ["no", "exp", "start", "tlim", "dlim", "wlim", "mlim", "ylim", "services"].includes(key.toLowerCase()),
+        );
         if (!hasConfigFields) {
           return [{ authConfig: [] }, null];
         }
@@ -1005,6 +992,7 @@ export class AIProxyManager {
     if (allPermFallback !== null) {
       return [allPermFallback, null];
     }
+    if (missingAuth) return [{ authConfig: [] }, null];
 
     return [null, lastError || new Error("ErrConnectToAccountPeersFail")];
   }
