@@ -9,6 +9,8 @@ export function walletAddress(value: unknown): string {
 
 export function loginWalletAddress(login: Account): string {
   const address = walletAddress(login.ethAccount);
+  // 应用登录的 accountInfo.account 是应用公钥，EVM 地址只取顶层 ethAccount。
+  if ((login.loginMethod === "phone" || login.loginMethod === "wechat") && !address) return "";
   const info = login.accountInfo;
   // Only use metadata delivered with this login. The browser's selected
   // wallet and the previous DC session may belong to different accounts.
@@ -25,12 +27,15 @@ export function loginAccountInfo(login: Account, evmAddress: string): AccountInf
   const appAddress = login.appAccount?.length === 32
     ? "0x" + Array.from(login.appAccount, byte => byte.toString(16).padStart(2, "0")).join("")
     : "";
-  const address = evmAddress || (!login.ethAccount ? appAddress : "");
+  const appLogin = login.loginMethod === "phone" || login.loginMethod === "wechat";
+  const address = appLogin ? appAddress : evmAddress || (!login.ethAccount ? appAddress : "");
   if (info?.nftAccount && (!login.nftAccount || login.nftAccount === info.nftAccount)) {
-    const matches = evmAddress
-      ? walletAddress(info.account).toLowerCase() === evmAddress.toLowerCase()
-      : !!appAddress && typeof info.account === "string" && info.account.toLowerCase() === appAddress;
-    if (!info.account || matches) return info;
+    if (!info.account) return info;
+    // 过渡版本可能同时返回应用资料和 ethAccount，但没有登录方式。
+    // 仅保留与本次公钥相符的资料，不据此推断登录方式。
+    const matchesApp = appAddress && typeof info.account === "string" && info.account.toLowerCase() === appAddress;
+    if (matchesApp && (!login.loginMethod || appLogin || !evmAddress)) return info;
+    if (!appLogin && evmAddress && walletAddress(info.account).toLowerCase() === evmAddress.toLowerCase()) return info;
   }
   if (!login.nftAccount) return undefined;
   return { nftAccount: login.nftAccount, name: login.nftAccount, account: address } as AccountInfo;

@@ -55,6 +55,8 @@ export interface APPInfo {
   themeColor?: string;
 }
 
+export type WalletLoginMethod = "wechat" | "phone" | "password";
+
 /** 本次钱包登录的选项；省略时使用默认值，不继承上一次调用。 */
 export interface WalletLoginOptions {
   /** 应用需要有效的 EVM 地址时，拒绝恢复缺少地址的旧会话。 */
@@ -64,7 +66,7 @@ export interface WalletLoginOptions {
   /** 默认记住登录，与快捷密码独立。传 false 只保留当前页面会话。 */
   rememberLogin?: boolean;
   /** 默认优先解锁上次使用的密码账号，否则普通手机浏览器选 phone，其他环境选 wechat。 */
-  loginMethod?: "wechat" | "phone" | "password";
+  loginMethod?: WalletLoginMethod;
 }
 
 export interface ThemeObj {
@@ -416,6 +418,8 @@ export interface ModelConfig {
 
 export interface Account {
   loginRemembered?: boolean;
+  /** 钱包最终完成的登录方式，旧版钱包或旧会话可能没有此字段。 */
+  loginMethod?: WalletLoginMethod;
   nftAccount: string; // NFT账号
   appAccount: Uint8Array; // 应用专用账号公钥
   account: string; // 存储账号公钥,appAccount的base32编码字符串

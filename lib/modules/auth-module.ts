@@ -9,7 +9,7 @@ import { createLogger } from "../util/logger";
 import { getPeerIdString, isBase32, sleep } from "../util/utils";
 import { Ed25519PrivKey, Ed25519PubKey } from "../common/dc-key/ed25519";
 import { Errors } from "../common/error";
-import { loginAccountInfo, loginWalletAddress } from "../common/wallet-address";
+import { loginAccountInfo, loginWalletAddress, walletAddress } from "../common/wallet-address";
 import {
   dc_protocol,
   isIframeOpen,
@@ -52,6 +52,8 @@ export class AuthModule implements DCModule, IAuthOperations {
   private unavailableConnections = new Set<DCConnectInfo>();
   private walletManager!: WalletManager;
   private loginGeneration = 0;
+  private undoTemporaryIdentity?: () => void;
+  private manualLogin?: { account: Account; result: Promise<Account> };
   private wechatStartup?: {
     appId: string;
     result: Promise<[Account | null, Error | null]>;
@@ -93,6 +95,8 @@ export class AuthModule implements DCModule, IAuthOperations {
    */
   async shutdown(): Promise<void> {
     this.loginGeneration++;
+    this.undoTemporaryIdentity?.();
+    this.manualLogin = undefined;
     this.loginInfoRequest = undefined;
     this.wechatStartup = undefined;
     // 停止Token维护任务
@@ -128,8 +132,7 @@ export class AuthModule implements DCModule, IAuthOperations {
     if (options.requireEvmAddress && !address) throw Errors.INVALID_WALLET_ADDRESS;
     account.accountInfo = loginAccountInfo(account, address);
     if (!account.nftAccount && account.accountInfo) account.nftAccount = account.accountInfo.nftAccount;
-    // Older wallet bridges omit this field. An explicit empty string tells
-    // confirmWalletLogin to clear the saved password-login preference.
+    // 兼容未返回 ethAccount 的旧钱包。
     if (address || typeof account.ethAccount === "string") account.ethAccount = address;
   }
 
@@ -147,7 +150,16 @@ export class AuthModule implements DCModule, IAuthOperations {
     if (!this.context.connectedDc?.client) throw new Error("dcClient is null");
     options = this.withLoginPreference(options);
     const account = await this.walletManager.openConnect(accountInfo, options);
-    return this.completeWalletLogin(account, options, checkLogin);
+    checkLogin();
+    // 同一个钱包弹窗的重复调用共享登录结果，避免相互取消和重复获取令牌。
+    if (this.manualLogin?.account === account) return this.manualLogin.result;
+    const result = this.completeWalletLogin(account, options, checkLogin);
+    this.manualLogin = { account, result };
+    try {
+      return await result;
+    } finally {
+      if (this.manualLogin?.result === result) this.manualLogin = undefined;
+    }
   }
 
   // 旧版 DApp 在 dc.init() 返回后根据此标记决定是否调用 getLoginInfo()。
@@ -164,27 +176,67 @@ export class AuthModule implements DCModule, IAuthOperations {
     }
   }
 
+  // 取令牌前必须安装本次签名身份。失败或被新登录替代时，整体恢复原会话。
+  private beginLogin(checkSession = this.loginGuard()) {
+    checkSession();
+    this.undoTemporaryIdentity?.();
+    const dc = this.context;
+    let restore: (() => void) | undefined;
+    const undo = () => {
+      if (this.undoTemporaryIdentity !== undo) return;
+      this.undoTemporaryIdentity = undefined;
+      restore?.();
+    };
+    this.undoTemporaryIdentity = undo;
+    const check = () => {
+      checkSession();
+      if (this.undoTemporaryIdentity !== undo) throw new Error("登录状态已变更，请重新登录");
+    };
+    const install = (
+      account: Account, key: Ed25519PubKey, secret: Ed25519PrivKey | null = null,
+      parent?: Ed25519PubKey, backup: DCConnectInfo = {},
+    ) => {
+      check();
+      const { publicKey, privateKey, parentPublicKey, ethAddress, userInfo, accountInfo, dbThreadId, AccountBackupDc } = dc;
+      const sameAccount = userInfo?.account === account.account && userInfo?.nftAccount === account.nftAccount;
+      restore = () => {
+        if (dc.publicKey !== key) return;
+        // 主节点可能已签发新令牌，备用节点随后失败。旧身份不能继续使用新令牌。
+        if (!sameAccount) void dc.connectedDc.client?.ClearToken?.();
+        Object.assign(dc, { publicKey, privateKey, parentPublicKey, ethAddress, userInfo, accountInfo, dbThreadId, AccountBackupDc });
+      };
+      dc.publicKey = key;
+      dc.privateKey = secret;
+      dc.parentPublicKey = parent ?? (sameAccount ? parentPublicKey : undefined);
+      dc.AccountBackupDc = backup;
+      dc.ethAddress = account.ethAccount || "";
+      dc.userInfo = null;
+      dc.accountInfo = account.accountInfo ?? {} as AccountInfo;
+      if (!sameAccount) dc.dbThreadId = "";
+    };
+    const commit = (account: Account) => {
+      check();
+      dc.userInfo = account;
+      this.undoTemporaryIdentity = undefined;
+    };
+    return { check, install, commit, undo };
+  }
+
   // 微信回跳和手动登录共用同一套账户、订阅和令牌处理。
-  private async completeWalletLogin(account: Account, options: WalletLoginOptions, checkLogin: () => void): Promise<Account> {
-    checkLogin();
-    const { privateKey, publicKey: previousKey, ethAddress } = this.context;
-    let publicKey: Ed25519PubKey | undefined;
+  private async completeWalletLogin(account: Account, options: WalletLoginOptions, checkSession: () => void): Promise<Account> {
+    const login = this.beginLogin(checkSession);
     try {
       this.prepareWalletLogin(account, options);
-      publicKey = new Ed25519PubKey(account.appAccount);
+      const publicKey = new Ed25519PubKey(account.appAccount);
       const storageStatus = await this.checkStorageLogin(publicKey.toString());
-      checkLogin();
-      this.context.privateKey = null;
-      this.context.publicKey = publicKey;
       account.account = publicKey.string();
-      this.context.ethAddress = account.ethAccount || "";
-      await this.getUserToken(publicKey.string());
-      checkLogin();
+      login.install(account, publicKey);
+      await this.getUserToken(account.account, undefined, login.check);
+      login.check();
       await this.walletManager.confirmWalletLogin(account);
-      checkLogin();
+      login.check();
       if (storageStatus === "active") await this.checkSpaceAfterLoginSafely(publicKey.toString());
-      checkLogin();
-      this.context.accountInfo = account.accountInfo ?? {} as AccountInfo;
+      login.check();
       if (storageStatus === "grace") {
         this.context.dbThreadId = "";
         void this.renewStoragePlan();
@@ -192,19 +244,17 @@ export class AuthModule implements DCModule, IAuthOperations {
       this.startDcPeerTokenKeepValidTask();
       const hasAccount = !!(account.nftAccount || account.accountInfo?.nftAccount);
       this.setLoginSessionMarker(hasAccount && options.rememberLogin !== false && account.loginRemembered !== false);
+      login.commit(account);
       return account;
     } catch (error) {
-      // 取令牌时会临时切换签名身份。退出或其他登录已替换公钥时不能覆盖新状态。
-      if (publicKey && this.context.publicKey === publicKey) {
-        this.context.privateKey = privateKey;
-        this.context.publicKey = previousKey;
-        this.context.ethAddress = ethAddress;
-      }
-      checkLogin();
+      login.check();
+      login.undo();
       if (account.loginRemembered) {
         await this.walletManager.rollbackWalletLogin(account).catch(() => logger.warn("撤销本次钱包登录保存失败"));
       }
       throw error;
+    } finally {
+      login.undo();
     }
   }
 
@@ -251,7 +301,6 @@ export class AuthModule implements DCModule, IAuthOperations {
     const account = await this.walletManager.getLoginInfo(options);
     await this.completeWalletLogin(account, options, checkLogin);
     checkLogin();
-    this.context.userInfo = account;
     return account;
   }
 
@@ -292,35 +341,40 @@ export class AuthModule implements DCModule, IAuthOperations {
   private async getUserToken(
     publicKeyBase32: string,
     signCallback?: (payload: Uint8Array) => Promise<Uint8Array>,
+    checkLogin = this.loginGuard(),
   ): Promise<void> {
     if (!this.context.connectedDc?.client) {
       throw new Error("dcClient is null");
     }
 
-    // 获取token
+    const sign = async (payload: Uint8Array) => {
+      checkLogin();
+      const signature = await (signCallback ? signCallback(payload) : this.signWith(payload));
+      checkLogin();
+      return signature;
+    };
     const token = await this.context.connectedDc?.client.GetToken(
       this.context.appInfo.appId || "",
       publicKeyBase32,
-      (payload: Uint8Array): Promise<Uint8Array> => {
-        return signCallback ? signCallback(payload) : this.signWith(payload);
-      },
+      sign,
     );
 
+    checkLogin();
     if (!token) {
       throw new Error("GetToken error");
     }
     // 存在token， 获取用户备用节点
     await this.getAccountBackupDc();
+    checkLogin();
     if (this.context.AccountBackupDc?.client) {
       //备份节点存在,获取备份节点连接的token
       // 获取账号备用节点token
       await this.context.AccountBackupDc?.client.GetToken(
         this.context.appInfo.appId || "",
         publicKeyBase32,
-        (payload: Uint8Array): Promise<Uint8Array> => {
-          return signCallback ? signCallback(payload) : this.signWith(payload);
-        },
+        sign,
       );
+      checkLogin();
     }
   }
 
@@ -419,13 +473,13 @@ export class AuthModule implements DCModule, IAuthOperations {
       }
       const account = await this.accountLoginWithWalletCall(nAccountInfo, loginOptions);
       checkLogin();
-      if (useSavedAccount && account?.accountInfo?.nftAccount) {
+      // 用户可能在密码页切换到手机或微信，不把应用公钥保存为密码账号。
+      if (useSavedAccount && account.loginMethod === "password" && account.accountInfo?.nftAccount) {
         updateData(store_account, {
           key: "currentAccount",
           value: account.accountInfo,
         });
       }
-      this.context.userInfo = account;
       return [account, null];
     } catch (error) {
       return [null, error as Error];
@@ -443,10 +497,21 @@ export class AuthModule implements DCModule, IAuthOperations {
 
   async exitLogin(): Promise<void> {
     this.loginGeneration++;
+    this.undoTemporaryIdentity = undefined;
+    this.manualLogin = undefined;
     this.loginInfoRequest = undefined;
     this.wechatStartup = undefined;
     this.stopTokenKeepValidTask();
     this.setLoginSessionMarker(false);
+    // 直接调用 auth.exitLogin() 也应清除和本次身份绑定的资料。
+    this.context.userInfo = null;
+    this.context.accountInfo = {} as AccountInfo;
+    this.context.parentPublicKey = undefined;
+    this.context.ethAddress = "";
+    this.context.dbThreadId = "";
+    void this.context.connectedDc.client?.ClearToken?.();
+    void this.context.AccountBackupDc.client?.ClearToken?.();
+    this.context.AccountBackupDc = {};
     await this.walletManager.exitLogin();
   }
 
@@ -478,129 +543,56 @@ export class AuthModule implements DCModule, IAuthOperations {
     safecode: string,
     options: { skipStorageCheck?: boolean } = {},
   ): Promise<[string, Error | null]> {
+    const login = this.beginLogin();
     try {
-      this.assertInitialized();
+      await this.assertInitialized();
+      login.check();
+      if (!this.context.connectedDc?.client) throw new Error("dcClient is null");
+      const appId = this.context.appInfo?.appId || "";
+      const walletAccount = await this.context.dcChain.getUserWalletAccount(nftAccount);
+      login.check();
+      if (!walletAccount) throw new Error("getUserWalletAccount error");
+      const userPubkey = Ed25519PubKey.edPubkeyFromStr(walletAccount);
+      const client = await this.context.dcutil.connectToUserDcPeer(userPubkey.raw);
+      login.check();
+      if (!client) throw new Error("connect to user dc peer failed");
+      const mnemonic = await new CommonClient(client).accountLogin(nftAccount, password, safecode);
+      login.check();
+      if (!mnemonic) throw new Error("accountLogin failed");
 
-      if (!this.context.connectedDc?.client) {
-        throw new Error("dcClient is null");
+      const storageStatus = options.skipStorageCheck
+        ? undefined
+        : await this.checkStorageLogin(userPubkey.toString());
+      login.check();
+      if (appId) {
+        const [registered, error] = await new AccountManager(this.context).generateAppAccount(appId, mnemonic);
+        login.check();
+        if (registered === null) throw error || new Error("generateAppAccount error");
       }
-      //连接account所在的节点,并获取client
-      let client = this.context.connectedDc?.client || null;
-      const walletAccount =
-        await this.context.dcChain?.getUserWalletAccount(nftAccount);
-      if (!walletAccount) {
-        throw new Error("getUserWalletAccount error");
-      }
-      const userPubkey: Ed25519PubKey =
-        Ed25519PubKey.edPubkeyFromStr(walletAccount);
-      const connectedClient = await this.context.dcutil.connectToUserDcPeer(
-        userPubkey.raw,
-      );
-      if (!connectedClient) {
-        throw new Error("connect to user dc peer failed");
-      }
-      client = connectedClient;
 
-      this.context.AccountBackupDc.nodeAddr = client.peerAddr; // 当前地址
-      this.context.AccountBackupDc.client = client;
-      const commonClient = new CommonClient(client);
-      const mnemonic = await commonClient.accountLogin(
-        nftAccount,
-        password,
-        safecode,
-      );
-      console.log("=================accountLogin success");
-
-      if (mnemonic) {
-        const storageStatus = options.skipStorageCheck
-          ? undefined
-          : await this.checkStorageLogin(userPubkey.toString());
-        if (options.skipStorageCheck || storageStatus === "grace") this.context.dbThreadId = "";
-        // 登录成功，清空临时私钥
-        this.context.privateKey = null;
-        this.context.publicKey = undefined;
-
-        let privateKey = null;
-        let publicKey = null;
-        if (this.context.appInfo?.appId) {
-          const accountManager = new AccountManager(this.context);
-
-          const res = await accountManager.generateAppAccount(
-            this.context.appInfo?.appId,
-            mnemonic,
-          );
-          console.log("=================generateAppAccount success");
-          if (res[0] === null) {
-            throw res[1] || new Error("generateAppAccount error");
-          }
-          // 获取私钥
-          const keymanager = new KeyManager();
-          privateKey = await keymanager.getEd25519KeyFromMnemonic(
-            mnemonic,
-            this.context.appInfo?.appId,
-          );
-          publicKey = privateKey.publicKey;
-          this.context.publicKey = publicKey;
-          const parentKey = await keymanager.getEd25519KeyFromMnemonic(
-            mnemonic,
-            "",
-          );
-          this.context.parentPublicKey = parentKey.publicKey;
-          this.context.privateKey = privateKey;
-        } else {
-          // 获取私钥
-          const keymanager = new KeyManager();
-          privateKey = await keymanager.getEd25519KeyFromMnemonic(mnemonic, "");
-          publicKey = privateKey.publicKey;
-          this.context.parentPublicKey = publicKey;
-          this.context.publicKey = publicKey;
-          this.context.privateKey = privateKey;
-        }
-        if (!this.context.publicKey) {
-          throw new Error("publicKey is null after login");
-        }
-        // 获取token
-        await this.getUserToken(
-          this.context.publicKey.string(),
-          async (payload: Uint8Array) => {
-            return privateKey.sign(payload);
-          },
-        );
-        // 登录后仍尝试补充链下资源，失败不阻断已通过身份验证的登录。
-        if (storageStatus === "active") await this.checkSpaceAfterLoginSafely(publicKey.toString());
-
-        // 定时维系token
-        this.startDcPeerTokenKeepValidTask();
-        //todo 确认这里原来为什么会要 this.context.privateKey = null
-        // 对 accountLogin 场景保留会话私钥，后续 getToken/refreshToken 走本地签名，
-        // 避免钱包桥接签名链路偶发 bad signature / decrypt invalid MAC。
-        // 注意：该私钥仅驻留当前运行时内存，会在刷新页面后失效。
-
-        this.context.userInfo = {
-          account: this.context.publicKey.string(),
-          nftAccount, // NFT账号
-          appAccount: this.context.publicKey.raw, // 应用专用账号公钥
-          ethAccount: "", // 以太坊兼容链上账号
-          chainId: "", // 区块链ID
-          chainName: "", // 区块链名称
-        };
-
-        // this.context.accountInfo = {
-        //   nftAccount, // NFT账号
-        //   account: this.context.publicKey.string(), // 应用专用账号公钥
-        //   name: "",
-        //   credentialId: "",
-        //   iv: new Uint8Array(),
-        //   mnemonic: new TextEncoder().encode(mnemonic).buffer,
-        //   timeStamp: 0,
-        //   type: "",
-        // }
-
-        return [mnemonic, null];
-      }
-      return ["", new Error("accountLogin failed")];
+      const keys = new KeyManager();
+      const privateKey = await keys.getEd25519KeyFromMnemonic(mnemonic, appId);
+      const publicKey = privateKey.publicKey;
+      const parent = appId ? (await keys.getEd25519KeyFromMnemonic(mnemonic, "")).publicKey : publicKey;
+      const account: Account = {
+        loginMethod: "password", nftAccount, appAccount: publicKey.raw, account: publicKey.string(),
+        // 钱包随后提供本次登录的 EVM 地址，绝不能沿用前一个账号的地址。
+        ethAccount: "", chainId: "", chainName: "",
+      };
+      login.install(account, publicKey, privateKey, parent, { nodeAddr: client.peerAddr, client });
+      if (options.skipStorageCheck || storageStatus === "grace") this.context.dbThreadId = "";
+      // 密码登录的应用私钥仅驻留当前运行时，令牌续期继续使用本地签名。
+      await this.getUserToken(account.account, async payload => privateKey.sign(payload), login.check);
+      login.check();
+      if (storageStatus === "active") await this.checkSpaceAfterLoginSafely(publicKey.toString());
+      login.check();
+      this.startDcPeerTokenKeepValidTask();
+      login.commit(account);
+      return [mnemonic, null];
     } catch (error) {
       return ["", error as Error];
+    } finally {
+      login.undo();
     }
   }
 
@@ -736,7 +728,19 @@ export class AuthModule implements DCModule, IAuthOperations {
       return [null, new Error("钱包认证模块不可用")];
     }
     try {
-      const ethAccount = await this.walletManager.getEvmAccount();
+      const checkLogin = this.loginGuard();
+      const { publicKey, userInfo, ethAddress } = this.context;
+      // 钱包的本地选择可能是另一名用户的密码账号，不能补作微信或短信的默认地址。
+      if ((userInfo?.loginMethod === "phone" || userInfo?.loginMethod === "wechat") &&
+          !walletAddress(userInfo.ethAccount)) throw Errors.INVALID_WALLET_ADDRESS;
+      const ethAccount = walletAddress(await this.walletManager.getEvmAccount());
+      checkLogin();
+      if (publicKey !== this.context.publicKey || userInfo !== this.context.userInfo ||
+          ethAddress !== this.context.ethAddress) throw new Error("登录状态已变更，请重新登录");
+      const current = walletAddress(userInfo?.ethAccount) || walletAddress(ethAddress);
+      if (!ethAccount || (current && current.toLowerCase() !== ethAccount.toLowerCase())) {
+        throw Errors.INVALID_WALLET_ADDRESS;
+      }
       this.context.ethAddress = ethAccount;
       return [ethAccount, null];
     } catch (error) {
@@ -921,13 +925,19 @@ export class AuthModule implements DCModule, IAuthOperations {
    */
   public async getAccountBackupDc(): Promise<void> {
     // 存在token， 获取用户备用节点
+    const checkLogin = this.loginGuard();
+    const backup = this.context.AccountBackupDc;
     const accountManager = new AccountManager(this.context);
 
     const reply = await accountManager.getAccountNodeAddr();
-    if (reply && reply[0]) {
+    checkLogin();
+    if (backup === this.context.AccountBackupDc && reply && reply[0]) {
       const nodeAddr = reply[0];
-      this.context.AccountBackupDc.nodeAddr = nodeAddr; // 当前地址
-      this.context.AccountBackupDc.client = await this.newDcClient(nodeAddr);
+      const client = await this.newDcClient(nodeAddr);
+      checkLogin();
+      if (backup !== this.context.AccountBackupDc) return;
+      backup.nodeAddr = nodeAddr;
+      backup.client = client;
     }
   }
 

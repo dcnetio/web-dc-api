@@ -465,7 +465,10 @@ test('rememberLogin is independent of the quick password and part of the connect
     return { data: { data: { success: true, message: { appAccount: 'public' } } } };
   };
   const login = manager.openConnect({}, { loginMethod: 'wechat', rememberLogin: true });
-  await assert.rejects(manager.openConnect({}, { loginMethod: 'wechat', rememberLogin: false }), /其他登录选项/);
+  await Promise.all([
+    assert.rejects(manager.openConnect({}, { loginMethod: 'wechat', rememberLogin: false }), /其他登录选项/),
+    assert.rejects(manager.openConnect({}, { loginMethod: 'wechat', rememberLogin: true, requireEvmAddress: true }), /其他登录选项/),
+  ]);
   await login;
   assert.equal(sent[0].data.needQuickPassword, false);
   assert.equal(sent[0].data.rememberLogin, true);
@@ -531,6 +534,67 @@ test('only the latest opted-in wallet login can be confirmed once', async () => 
   await manager.confirmWalletLogin(latest);
   assert.equal(latest.loginRemembered, true);
   assert.deepEqual(saves, [{ enabled: true, appAccount: latest.appAccount }]);
+});
+
+test('late confirmations cannot change the preference after a newer login, rollback or exit', async t => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const storage = new Map();
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value),
+    removeItem: key => storage.delete(key),
+  } });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'localStorage', original);
+    else delete globalThis.localStorage;
+  });
+  const manager = new Manager({ appInfo: { appId: 'app' } });
+  manager.openWalletForChannel = async () => null;
+  manager.sendMessageToIframe = async ({ data }) => ({ data: { data: { success: true, message: {
+    appAccount: 'key', loginMethod: data?.loginMethod, loginRemembered: false,
+  } } } });
+  const login = loginMethod => manager.openConnect({}, { loginMethod, rememberLogin: false });
+  const previous = await login('password');
+  const current = await login('wechat');
+  await manager.confirmWalletLogin(current);
+  await manager.confirmWalletLogin(previous);
+  assert.notEqual(manager.resolveLoginOptions().loginMethod, 'password');
+  const cancelled = await login('password');
+  await manager.rollbackWalletLogin(cancelled);
+  await manager.confirmWalletLogin(cancelled);
+  assert.notEqual(manager.resolveLoginOptions().loginMethod, 'password');
+  const expired = await login('password');
+  await manager.exitLogin();
+  await manager.confirmWalletLogin(expired);
+  assert.notEqual(manager.resolveLoginOptions().loginMethod, 'password');
+});
+
+test('a late cached response cannot replace or disconnect a manual wallet login', async () => {
+  const manager = new Manager({ appInfo: { appId: 'app' } });
+  const restore = Promise.withResolvers();
+  const manual = Promise.withResolvers();
+  const port = {};
+  manager.readRememberedLogin = () => restore.promise;
+  manager.openWalletForChannel = async () => { manager.channelPort2 = port; return null; };
+  manager.sendMessageToIframe = () => manual.promise;
+  const previous = manager.getLoginInfo();
+  const latest = manager.openConnect({}, { loginMethod: 'phone' });
+  await assert.rejects(manager.getLoginInfo(), /已有登录请求/);
+  restore.resolve({ success: true, message: { appAccount: 'old', loginMethod: 'password' } });
+  await assert.rejects(previous, /登录状态已变更/);
+  assert.equal(manager.channelPort2, port);
+  manual.resolve({ data: { data: { success: true, message: { appAccount: 'new', loginMethod: 'phone' } } } });
+  assert.equal((await latest).loginMethod, 'phone');
+});
+
+test('both login paths discard unsupported login methods from a bridge', async () => {
+  const manager = new Manager({ appInfo: { appId: 'app' } });
+  manager.openWalletForChannel = async () => null;
+  manager.initCommChannel = async () => {};
+  manager.sendMessageToIframe = async () => ({ data: { data: { success: true, message: {
+    appAccount: 'key', loginMethod: 'ed25519', ethAccount: '0x' + 'ab'.repeat(20),
+  } } } });
+  assert.equal((await manager.openConnect({}, { loginMethod: 'password' })).loginMethod, undefined);
+  assert.equal((await manager.getLoginInfo()).loginMethod, undefined);
 });
 
 test('default rememberLogin does not override a WeChat opt-out at departure', async () => {
@@ -718,7 +782,7 @@ test('password login after switching tabs survives exit and takes priority over 
   });
   const options = { needQuickPassword: false, rememberLogin: false };
   const urls = [];
-  let account = { appAccount: 'app-key', ethAccount: 'wallet', accountInfo: { account: 'wallet' } };
+  let account = { appAccount: 'app-key', loginMethod: 'password', signatureType: 'ed25519', ethAccount: '0x' + 'ab'.repeat(20) };
   function create(appId = 'app') {
     const manager = new Manager({ appInfo: { appId } });
     manager.openWalletForChannel = async opts => {
@@ -752,7 +816,7 @@ test('password login after switching tabs survives exit and takes priority over 
     assert.equal(new URL(returning.getWalletPageUrl(explicit)).searchParams.get('method'), loginMethod);
   }
 
-  account = { appAccount: 'phone-key', ethAccount: '', accountInfo: { account: 'phone' } };
+  account = { appAccount: 'phone-key', ethAccount: '0x' + 'ab'.repeat(20), loginMethod: 'phone', signatureType: 'ed25519', accountInfo: { account: 'phone' } };
   await returning.confirmWalletLogin(await returning.openConnect({}, resolved));
   assert.equal(storage.size, 0);
   assert.notEqual(create().resolveLoginOptions(options).loginMethod, 'password');
@@ -774,15 +838,26 @@ for (const blocked of [false, true]) {
       else delete globalThis.localStorage;
     });
     const manager = new Manager({ appInfo: { appId: 'restored' } });
-    let ethAccount = 'wallet-address';
-    manager.readRememberedLogin = async () => ({ success: true, message: { appAccount: 'key', ethAccount } });
+    let loginMethod;
+    const ethAccount = '0x' + 'ab'.repeat(20);
+    manager.readRememberedLogin = async () => ({ success: true, message: {
+      appAccount: 'key', ethAccount, loginMethod, signatureType: 'ed25519',
+    } });
     manager.sendMessageToIframe = async () => ({ data: { data: { success: true } } });
-    await manager.confirmWalletLogin(await manager.getLoginInfo());
+    const restore = async method => {
+      loginMethod = method;
+      await manager.confirmWalletLogin(await manager.getLoginInfo());
+      return manager.resolveLoginOptions().loginMethod;
+    };
+    assert.notEqual(await restore(undefined), 'password');
+    assert.equal(await restore('password'), 'password');
+    assert.equal(await restore(undefined), 'password');
+    assert.equal(await restore('invalid'), 'password');
     await manager.exitLogin();
     assert.equal(manager.resolveLoginOptions({ needQuickPassword: false }).loginMethod, 'password');
     assert.equal(manager.resolveLoginOptions({ loginMethod: 'phone' }).loginMethod, 'phone');
-    ethAccount = '';
-    await manager.confirmWalletLogin(await manager.getLoginInfo());
-    assert.notEqual(manager.resolveLoginOptions().loginMethod, 'password');
+    assert.notEqual(await restore('wechat'), 'password');
+    assert.equal(await restore('password'), 'password');
+    assert.notEqual(await restore('phone'), 'password');
   });
 }

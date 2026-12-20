@@ -264,7 +264,11 @@ const [account, error] = await dc.auth.accountLoginWithWallet({
 | `rememberLogin` | `true` | 传入 DApp 的自动登录开关。开启时允许钱包保存和恢复应用登录，关闭时只保留当页会话。 |
 | `loginMethod` | 优先解锁上次使用的密码账号，否则普通手机浏览器为 `"phone"`，其他环境为 `"wechat"` | 可选 `"wechat"`、`"phone"` 或 `"password"`，用户仍可切换。微信/短信只提供应用账号，不提供 EVM 权限。 |
 
-SDK 按钱包来源和应用 ID 在 DApp 本地记录上次是否使用密码登录。退出或关闭自动登录后，该标记仍可让微信 H5 跳过登录方式选择框。钱包会检查本地账号并要求解锁。改用微信或短信成功后清除标记。明确指定 `loginMethod` 时优先使用指定入口。要求重新输入账号密码时，同时传入 `loginMethod: "password"` 和 `needQuickPassword: false`。
+登录请求的 `options.loginMethod` 指定初始入口。登录成功后的 `account.loginMethod` 表示实际完成的方式，类型为 `WalletLoginMethod`。账号密码登录和已保存密码账号的解锁返回 `password`，短信返回 `phone`，微信授权返回 `wechat`。微信首次绑定手机号后仍返回 `wechat`。三种方式均可返回 `ethAccount` 作为创建应用时的默认奖励地址，也都可以使用 Ed25519 应用密钥签名。
+
+升级时先更新 DApp 使用的 SDK 和 wallet-iframe，再启用钱包端的微信、短信地址回传。旧版 SDK 可能把带有 `ethAccount` 的登录误判为密码登录。旧钱包或旧缓存缺少有效的 `loginMethod` 时，该字段为 `undefined`，调用方应将登录方式视为未知。
+
+SDK 按钱包来源和应用 ID 记录密码入口偏好。`password` 记住该入口，`phone` 和 `wechat` 清除偏好。旧会话没有登录方式时保留原选择。该偏好不会授予支付或签名权限。退出或关闭自动登录后，微信 H5 仍可据此跳过登录方式选择框，钱包会检查本地账号并要求解锁。明确指定 `loginMethod` 时优先使用指定入口。要求重新输入账号密码时，同时传入 `loginMethod: "password"` 和 `needQuickPassword: false`。
 
 手动登录、微信回跳和启动恢复都应传入相同的 `rememberLogin` 设置。登录后可调用 `await dc.auth.setRememberLogin(enabled)` 立即保存或移除当前应用的凭据。关闭后当前页面仍能签名。`await dc.exit()` 同时清除当前登录和已保存的记录。是否记住登录与 `needQuickPassword` 相互独立。
 

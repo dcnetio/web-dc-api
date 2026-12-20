@@ -46,6 +46,7 @@ function setup(failure) {
       async accountLogin() { if (failure === 'password') throw failureError; return 'test mnemonic'; }
     },
     AccountManager: class {
+      async getAccountNodeAddr() { return ['backup-peer', null]; }
       async generateAppAccount(_appId, _mnemonic, options) {
         state.registrations++;
         state.registrationOptions = options;
@@ -185,7 +186,8 @@ test('public wallet login forwards per-call options and skips saved accounts whe
   const calls = [];
   state.auth.walletManager.openConnect = async (accountInfo, options) => {
     calls.push({ accountInfo, options });
-    return { appAccount: new Uint8Array([1]), accountInfo: { nftAccount: 'new' } };
+    return { appAccount: new Uint8Array([1]), nftAccount: 'new', ethAccount: '0x' + 'ab'.repeat(20),
+      loginMethod: options.loginMethod || 'password', accountInfo: { nftAccount: 'new' } };
   };
   const options = { needQuickPassword: false, loginMethod: 'phone' };
   assert.equal((await state.auth.accountLoginWithWallet(options))[1], null);
@@ -198,6 +200,236 @@ test('public wallet login forwards per-call options and skips saved accounts whe
   assert.equal(calls[1].accountInfo.nftAccount, 'saved');
   assert.equal(state.savedReads, 1);
   assert.equal(state.savedWrites, 1);
+});
+
+test('switching away from the password tab never caches an application key as a password profile', async () => {
+  const state = setup();
+  state.iframe = true;
+  state.auth.walletManager.openConnect = async () => ({
+    appAccount: appKey, nftAccount: 'current', loginMethod: 'wechat', ethAccount: '0x' + 'ab'.repeat(20),
+    accountInfo: { nftAccount: 'current', account: appHex },
+  });
+  const [user, error] = await state.auth.accountLoginWithWallet({ loginMethod: 'password' });
+  assert.ifError(error);
+  assert.equal(user.accountInfo.account, appHex);
+  assert.equal(state.savedReads, 1);
+  assert.equal(state.savedWrites || 0, 0);
+});
+
+test('direct password authentication identifies the method even without an EVM address', async () => {
+  const { auth } = setup();
+  const [, error] = await auth.accountLogin('test-nft', 'password', '000000');
+  assert.ifError(error);
+  assert.equal(auth.context.userInfo.loginMethod, 'password');
+  assert.equal(auth.context.userInfo.ethAccount, '');
+});
+
+function previousSession() {
+  const ethAddress = '0x' + 'ab'.repeat(20);
+  return {
+    publicKey: { string: () => 'previous-key' }, privateKey: {}, parentPublicKey: {},
+    userInfo: { nftAccount: 'previous', account: 'previous-key', ethAccount: ethAddress },
+    accountInfo: { nftAccount: 'previous', account: ethAddress }, ethAddress,
+    AccountBackupDc: { client: { token: 'previous' } }, dbThreadId: 'previous-database',
+  };
+}
+
+for (const [name, login] of Object.entries(logins)) {
+  test(name + ' never combines a new signer with the previous account or database', async () => {
+    const { auth } = setup();
+    const previous = previousSession();
+    Object.assign(auth.context, previous);
+    auth.getUserToken = async () => {
+      assert.equal(auth.context.ethAddress, '');
+      assert.equal(auth.context.userInfo, null);
+      assert.notEqual(auth.context.accountInfo?.account, previous.ethAddress);
+      assert.notEqual(auth.context.parentPublicKey, previous.parentPublicKey);
+      assert.notEqual(auth.context.AccountBackupDc.client, previous.AccountBackupDc.client);
+      assert.equal(auth.context.dbThreadId, '');
+    };
+    const [, error] = await login(auth);
+    assert.ifError(error);
+    assert.equal(auth.context.userInfo.nftAccount, 'test-nft');
+    assert.equal(auth.context.ethAddress, '');
+    assert.equal(auth.context.dbThreadId, '');
+  });
+
+  test(name + ' token failure restores the complete prior identity', async () => {
+    const { auth, failureError } = setup('token');
+    const previous = previousSession();
+    Object.assign(auth.context, previous);
+    const [, error] = await login(auth);
+    assert.equal(error, failureError);
+    for (const [key, value] of Object.entries(previous)) assert.equal(auth.context[key], value, key);
+    assert.equal(auth.context.AccountBackupDc.client.token, 'previous');
+  });
+}
+
+test('a repeated restore of the same account preserves its database', async () => {
+  const { auth } = setup();
+  assert.ifError((await auth.getLoginInfo())[1]);
+  auth.context.dbThreadId = 'active-database';
+  assert.ifError((await auth.getLoginInfo())[1]);
+  assert.equal(auth.context.dbThreadId, 'active-database');
+});
+
+test('a delayed EVM lookup cannot replace the current login address', async () => {
+  const { auth } = setup();
+  const pending = Promise.withResolvers();
+  auth.walletManager.getEvmAccount = () => pending.promise;
+  const lookup = auth.getEvmAccountFromWallet();
+  const current = previousSession();
+  Object.assign(auth.context, current);
+  pending.resolve('0x' + 'cc'.repeat(20));
+  const [address, error] = await lookup;
+  assert.equal(address, null);
+  assert.ok(error);
+  assert.equal(auth.context.ethAddress, current.ethAddress);
+});
+
+test('the selected password wallet cannot supply or replace an application login address', async () => {
+  for (const loginMethod of ['wechat', 'phone']) {
+    for (const ethAccount of ['', '0x' + '22'.repeat(20)]) {
+      const { auth } = setup();
+      auth.context.userInfo = { loginMethod, ethAccount };
+      auth.context.ethAddress = ethAccount;
+      auth.walletManager.getEvmAccount = async () => '0x' + '33'.repeat(20);
+      const [address, error] = await auth.getEvmAccountFromWallet();
+      assert.equal(address, null);
+      assert.equal(error.code, 'INVALID_WALLET_ADDRESS');
+      assert.equal(auth.context.ethAddress, ethAccount);
+    }
+  }
+});
+
+test('a backup token error invalidates the token issued for the failed replacement', async () => {
+  const { auth } = setup();
+  delete auth.getUserToken; // Run the actual SDK token and backup-node flow.
+  const previous = previousSession();
+  Object.assign(auth.context, previous);
+  const client = auth.context.connectedDc.client;
+  client.GetToken = async (_app, key, sign) => {
+    await sign(Uint8Array.of(1));
+    return client.token = key;
+  };
+  client.ClearToken = async () => { client.token = ''; };
+  auth.newDcClient = async () => ({ GetToken: async () => { throw new Error('backup unavailable'); } });
+  const [, error] = await logins.password(auth);
+  assert.equal(error.message, 'backup unavailable');
+  assert.equal(client.token, '');
+  assert.equal(auth.context.AccountBackupDc, previous.AccountBackupDc);
+  assert.equal(auth.context.userInfo, previous.userInfo);
+});
+
+test('a pending signature cannot complete under a different login', async () => {
+  const { auth } = setup();
+  delete auth.getUserToken;
+  const signing = Promise.withResolvers(), signed = Promise.withResolvers();
+  auth.walletManager.sign = async () => { signing.resolve(); return signed.promise; };
+  auth.context.connectedDc.client.GetToken = async (_app, _key, sign) => {
+    await sign(Uint8Array.of(1));
+    return 'token';
+  };
+  const restore = auth.getLoginInfo();
+  await signing.promise;
+  auth.getUserToken = async () => {};
+  assert.ifError((await logins.password(auth))[1]);
+  signed.resolve(Uint8Array.of(2));
+  const [expired, error] = await restore;
+  assert.equal(expired, null);
+  assert.match(error.message, /登录状态已变更/);
+  assert.equal(auth.context.userInfo.loginMethod, 'password');
+});
+
+test('a delayed backup connection cannot replace the new user’s node', async () => {
+  const { auth } = setup();
+  delete auth.getUserToken;
+  const reached = Promise.withResolvers(), resume = Promise.withResolvers();
+  auth.context.connectedDc.client.GetToken = async () => 'token';
+  auth.newDcClient = async () => { reached.resolve(); return resume.promise; };
+  const restore = auth.getLoginInfo();
+  await reached.promise;
+  auth.getUserToken = async () => {};
+  assert.ifError((await logins.password(auth))[1]);
+  const current = auth.context.AccountBackupDc.client;
+  resume.resolve({ GetToken: async () => assert.fail('stale backup') });
+  assert.match((await restore)[1].message, /登录状态已变更/);
+  assert.equal(auth.context.AccountBackupDc.client, current);
+});
+
+test('logout while a direct password token is pending cannot restore the user', async () => {
+  const { dc, auth } = setupInit(false);
+  await dc.init();
+  const reached = Promise.withResolvers(), resume = Promise.withResolvers();
+  auth.getUserToken = () => { reached.resolve(); return resume.promise; };
+  const login = logins.password(auth);
+  await reached.promise;
+  await dc.exit();
+  resume.resolve();
+  const [result, error] = await login;
+  assert.ok(!result);
+  assert.match(error.message, /登录状态已变更/);
+  assert.equal(dc.userInfo, null);
+  assert.equal(dc.privateKey, undefined);
+  assert.equal(dc.parentPublicKey, undefined);
+  assert.equal(dc.ethAddress, '');
+});
+
+test('two callers sharing one wallet response obtain one session and one token', async () => {
+  const state = setup();
+  const { auth } = state;
+  const response = { appAccount: appKey, nftAccount: 'same', loginMethod: 'wechat' };
+  auth.walletManager.openConnect = async () => response;
+  const results = await Promise.all([auth.accountLoginWithWallet(), auth.accountLoginWithWallet()]);
+  for (const [account, error] of results) {
+    assert.ifError(error);
+    assert.equal(account, response);
+  }
+  assert.equal(state.tokens, 1);
+  assert.equal(state.maintenance, 1);
+});
+
+test('a slow restore cannot overwrite a subsequent manual login during token retrieval', async () => {
+  const { auth } = setup();
+  const reached = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  auth.walletManager.getLoginInfo = async () => ({
+    appAccount: appKey, nftAccount: 'old', loginMethod: 'password', ethAccount: '0x' + '11'.repeat(20),
+  });
+  auth.walletManager.openConnect = async () => ({
+    appAccount: new Uint8Array(32).fill(3), nftAccount: 'new', loginMethod: 'wechat', ethAccount: '0x' + '22'.repeat(20),
+  });
+  auth.getUserToken = () => { reached.resolve(); return resume.promise; };
+  const oldLogin = auth.getLoginInfo();
+  await reached.promise;
+  auth.getUserToken = async () => {};
+  const [current, error] = await auth.accountLoginWithWallet();
+  assert.ifError(error);
+  resume.resolve();
+  const [old, expired] = await oldLogin;
+  assert.equal(old, null);
+  assert.match(expired.message, /登录状态已变更/);
+  assert.equal(auth.context.userInfo, current);
+  assert.equal(auth.context.accountInfo.nftAccount, 'new');
+  assert.equal(auth.context.ethAddress, current.ethAccount);
+});
+
+test('failed replacement does not leave the temporary identity of a pending restore', async () => {
+  const { auth } = setup();
+  const guest = { privateKey: {}, publicKey: {}, ethAddress: '' };
+  Object.assign(auth.context, guest);
+  const reached = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  auth.getUserToken = () => { reached.resolve(); return resume.promise; };
+  const restore = auth.getLoginInfo();
+  await reached.promise;
+  auth.getUserToken = async () => { throw new Error('token failed'); };
+  const [, error] = await auth.accountLoginWithWallet();
+  assert.match(error.message, /token failed/);
+  resume.resolve();
+  assert.match((await restore)[1].message, /登录状态已变更/);
+  for (const key of Object.keys(guest)) assert.equal(auth.context[key], guest[key]);
+  assert.equal(auth.context.userInfo, undefined);
 });
 
 test('the low-level wallet call keeps accountInfo as the first argument', async () => {
@@ -430,7 +662,11 @@ function setupInit(callback = true, failure) {
   const restore = auth.walletManager.getLoginInfo;
   state.lookups = 0;
   auth.walletManager.hasWechatCallback = () => pending;
-  auth.walletManager.exitLogin = async () => {};
+  auth.walletManager.exitLogin = async () => {
+    // WalletManager clears both keys synchronously before waiting for the bridge.
+    dc.privateKey = undefined;
+    dc.publicKey = undefined;
+  };
   auth.walletManager.getLoginInfo = async options => {
     state.lookups++;
     pending = false;
@@ -685,6 +921,59 @@ for (const mode of ['phone', 'wechat', 'refresh']) {
   });
 }
 
+test('phone and WeChat sign-in and refresh retain the actual method, application key and EVM address', async () => {
+  const ethAccount = '0x' + 'ab'.repeat(20);
+  for (const loginMethod of ['phone', 'wechat']) {
+    for (const method of ['accountLoginWithWallet', 'getLoginInfo']) {
+      const { auth } = setup();
+      auth.walletManager.openConnect = auth.walletManager.getLoginInfo = async () => ({
+        appAccount: appKey, nftAccount: 'current', ethAccount, loginMethod,
+        ...(method === 'getLoginInfo' ? {} : { accountInfo: { nftAccount: 'current', account: appHex } }),
+      });
+      const [user, error] = await auth[method]({ requireEvmAddress: true });
+      assert.ifError(error);
+      assert.equal(user.accountInfo.account, appHex);
+      assert.equal(user.loginMethod, loginMethod);
+      assert.equal(user.ethAccount, ethAccount);
+      assert.equal(auth.context.ethAddress, ethAccount);
+    }
+  }
+});
+
+test('a legacy bridge can supply a matching application profile and ethAccount without identifying the login method', async () => {
+  const ethAccount = '0x' + 'ab'.repeat(20);
+  for (const method of ['getLoginInfo', 'accountLoginWithWallet']) {
+    const { auth } = setup();
+    const profile = { nftAccount: 'current', name: 'display name', type: 'DCT', account: appHex };
+    auth.walletManager.getLoginInfo = auth.walletManager.openConnect = async () => ({
+      appAccount: appKey, nftAccount: 'current', ethAccount, accountInfo: profile, signatureType: 'ed25519',
+    });
+    const [user, error] = await auth[method]({ loginMethod: 'password', requireEvmAddress: true });
+    assert.ifError(error);
+    assert.equal(user.loginMethod, undefined);
+    assert.equal(user.ethAccount, ethAccount);
+    assert.deepEqual(user.accountInfo, profile);
+    assert.deepEqual(auth.context.accountInfo, profile);
+  }
+});
+
+test('a legacy EVM login rejects an application profile from another NFT or key', async () => {
+  const ethAccount = '0x' + 'ab'.repeat(20);
+  for (const info of [
+    { nftAccount: 'other', account: appHex },
+    { nftAccount: 'current', account: '0x' + 'ff'.repeat(32) },
+  ]) {
+    const { auth } = setup();
+    auth.walletManager.getLoginInfo = async () => ({
+      appAccount: appKey, nftAccount: 'current', ethAccount, accountInfo: { ...info, name: 'wrong' },
+    });
+    const [user, error] = await auth.getLoginInfo({ requireEvmAddress: true });
+    assert.ifError(error);
+    assert.equal(user.accountInfo.account, ethAccount);
+    assert.equal(user.accountInfo.name, 'current');
+  }
+});
+
 test('restored EVM profiles keep their wallet address separate from the application key', async () => {
   const { auth } = setup();
   const ethAccount = '0x' + 'ab'.repeat(20);
@@ -727,6 +1016,16 @@ test('the application key never satisfies a required EVM address', async () => {
   const [, error] = await auth.getLoginInfo({ requireEvmAddress: true });
   assert.equal(error.code, 'INVALID_WALLET_ADDRESS');
   assert.equal(storage.size, 0);
+});
+
+test('a phone login cannot substitute an EVM profile for a missing ethAccount', async () => {
+  const { auth } = setup();
+  auth.walletManager.getLoginInfo = async () => ({
+    appAccount: appKey, loginMethod: 'phone', nftAccount: 'current', ethAccount: '',
+    accountInfo: { nftAccount: 'current', account: '0x' + '11'.repeat(20) },
+  });
+  const [, error] = await auth.getLoginInfo({ requireEvmAddress: true });
+  assert.equal(error.code, 'INVALID_WALLET_ADDRESS');
 });
 
 test('an old bridge omitting ethAccount clears stale addresses without changing login preference', async () => {

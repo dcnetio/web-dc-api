@@ -66,6 +66,21 @@ test('one explicit empty record produces one signed registration with a 20-byte 
   assert.deepEqual(calls.requests[0][2], hexToBytes(address.slice(2)));
 });
 
+test('all login methods default to ethAccount and accept a custom rewarder', async () => {
+  for (const loginMethod of [undefined, 'password', 'phone', 'wechat']) {
+    const { dc, calls, util } = await setup();
+    dc.userInfo = { nftAccount: 'current', ethAccount: address, loginMethod };
+    dc.ethAddress = deps['wallet-address'].loginWalletAddress(dc.userInfo);
+    assert.deepEqual(await util.registerAppId('app'), [true, null]);
+    dc.dcChain.getAPPInfo = async () => ({ owner: 'owner-public', rewarder: address, domain: '', fid: '' });
+    const other = '0x' + '11'.repeat(20);
+    assert.deepEqual(await util.setAppInfo('app', '', '', undefined, other), [true, null]);
+    assert.deepEqual(calls.requests.map(request => request[2]), [address, other].map(a => hexToBytes(a.slice(2))));
+    assert.equal(dc.ethAddress, address);
+    assert.equal(dc.userInfo.ethAccount, address);
+  }
+});
+
 test('creation cannot erase an existing app, publishing can update it', async () => {
   const { dc, calls, util } = await setup();
   dc.dcChain.getAPPInfo = async () => ({ owner: 'owner-public', rewarder: address, domain: '', fid: 'previous' });
