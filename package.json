@@ -69,7 +69,7 @@
     "datastore-idb": "^4.0.1",
     "dingrtc": "^3.9.31",
     "dompurify": "^3.4.0",
-    "grpc-libp2p-client": "^0.0.58",
+    "grpc-libp2p-client": "^0.0.60",
     "helia": "^6.0.0",
     "html2canvas": "^1.4.1",
     "ipfs-unixfs-importer": "^16.0.2",
