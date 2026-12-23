@@ -1532,6 +1532,29 @@ for (const [variant, fileFor] of variants) {
     secondPeer.resolve({});
     await pending;
     assert.equal(completed, true);
+    const missing = Object.assign(new Error('collection not found: missing_table'), {
+      code: 'ERR_COLLECTION_NOT_FOUND',
+    });
+    const timeout = new Error('timeout');
+    net.getRecords = async ([peer]) => { throw peer === peers[0] ? missing : timeout; };
+    net.syncThreadHeadsFromPeer = async () => { throw timeout; };
+    const Manager = methods(fileFor, 'DBManager', ['refreshDBFromDC']);
+    const manager = new Manager();
+    manager.network = net;
+    manager.decodeThreadId = async () => id('thread');
+    let releases = 0;
+    manager.dc = { acquireBackgroundTransport: async () => () => { releases++; } };
+    const error = await manager.refreshDBFromDC('thread', true);
+    assert.match(error.message, /thread.*every peer.*missing_table/);
+    assert.equal(error.cause.cause, missing);
+    assert.equal(error.cause.failures.length, 2);
+    assert.equal(error.cause.failures[0].recovery, timeout);
+    assert.equal(releases, 1);
+    // A later successful peer supersedes previous failures.
+    net.getRecords = async ([peer]) => { if (peer === peers[0]) throw missing; return {}; };
+    net.syncThreadHeadsFromPeer = async () => {};
+    assert.equal(await manager.refreshDBFromDC('thread', true), null);
+    assert.equal(releases, 2);
     peers.length = 0;
     await assert.rejects(net.pullThreadDeal(id('thread'), true), /No peers/);
   });
@@ -2113,4 +2136,43 @@ test('reimporting the same verified snapshot repairs missing revisions only for 
   assert.equal(data.has(rev + 'edited'), false);
   assert.equal(data.has(doc + 'deleted'), false);
   assert.equal(readJSON(data.get(rev + 'deleted')), 'later');
+});
+
+test('resuming initial sync waits for current schemas and keeps the marker on failure', async () => {
+  const Manager = methods(variants[0][1], 'DBManager', ['syncDBFromDC'], {
+    peerIdFromPrivateKey: () => id('writer'), SymmetricKey: { fromString: String },
+    ThreadKey: class { toString() { return 'key'; } }, pullThreadBackgroundTimeout: 1,
+    Errors: { ErrorThreadIDValidation: new Error('invalid thread') },
+  });
+  const manager = new Manager();
+  manager.decodeThreadId = async () => id('thread');
+  manager.getLogKey = async () => ({});
+  const events = [];
+  const configs = [{ name: 'existing', schema: { title: 'different' } }, { name: 'ai_chat_list' }];
+  const original = { schema: { title: 'original' } };
+  const db = {
+    collections: new Map([['existing', original]]),
+    datastore: { has: async () => true, delete: async key => events.push(String(key)) },
+    async newCollection(current) {
+      assert.equal(current, configs[1]);
+      await tick();
+      this.collections.set(current.name, current);
+      events.push('ready');
+    },
+  };
+  manager.dbs = new Map([['thread', db]]);
+  manager.network = { getThread: async () => ({ key: 'key' }), pullThread: async () => events.push('pull') };
+  manager.pullThreadBackground = async () => events.push('background');
+  const resume = block => manager.syncDBFromDC({}, 'thread', '', '', 'rk', 'sk', block, configs);
+  assert.equal(await resume(true), null);
+  assert.equal(await resume(false), null);
+  assert.equal(db.collections.get('existing'), original);
+  assert.deepEqual(events, ['ready', 'pull', '/initial-pull-v1', 'background']);
+  events.length = 0;
+  const failure = new Error('schema unavailable');
+  db.collections.delete('ai_chat_list');
+  db.newCollection = async () => { throw failure; };
+  assert.equal(await resume(true), failure);
+  assert.equal(await resume(false), failure);
+  assert.deepEqual(events, []);
 });

@@ -684,9 +684,9 @@ export class Network implements Net {
     try {
       await this.pullThreadDeal(id, options.multiPeersFlag);
     } catch (err) {
-      throw new Error(
+      throw Object.assign(new Error(
         `Error pulling thread ${id.toString()}: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      ), { cause: err });
     }
   }
 
@@ -843,6 +843,18 @@ export class Network implements Net {
           orderChecked = true;
         }
       };
+      const failures: { peer: string; paged: unknown; recovery: unknown }[] = [];
+      const syncFailure = (message: string) => {
+        // A later timeout must not hide a schema error from an earlier attempt.
+        const missing = failures.flatMap(f => [f.paged, f.recovery]).find(
+          error => error instanceof Error && "code" in error && error.code === "ERR_COLLECTION_NOT_FOUND",
+        );
+        const cause = missing ?? failures[failures.length - 1]?.recovery;
+        return Object.assign(
+          new Error(cause instanceof Error ? `${message}: ${cause.message}` : message),
+          { cause, failures },
+        );
+      };
       const syncPeer = async (
         peer: PeerId,
         offsetsToUpdate: Record<string, Head>,
@@ -893,6 +905,7 @@ export class Network implements Net {
             success = true;
           } catch (recoveryError) {
             console.warn(`Head synchronization with peer ${peer} failed:`, recoveryError);
+            failures.push({ peer: peer.toString(), paged: err, recovery: recoveryError });
             success = false;
           }
         }
@@ -909,6 +922,7 @@ export class Network implements Net {
 
         if (success) {
           firstPeerSuccess = true;
+          failures.length = 0;
           remainingPeers = peers.slice(i + 1);
           break;
         } else {
@@ -918,13 +932,13 @@ export class Network implements Net {
         }
       }
 
-      if (!firstPeerSuccess) throw new Error("Database synchronization failed on every peer");
+      if (!firstPeerSuccess) throw syncFailure("Database synchronization failed on every peer");
 
       if (multiPeersFlag) {
         for (const peer of remainingPeers) {
           const [latestOffsets] = await this.threadOffsets(tid);
           if (!await syncPeer(peer, latestOffsets)) {
-            throw new Error(`Database synchronization failed for peer ${peer}`);
+            throw syncFailure(`Database synchronization failed for peer ${peer}`);
           }
         }
       }

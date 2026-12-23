@@ -516,7 +516,11 @@ export class DB implements App, IDB {
       for (const e of events) {
         const collection = this.collections.get(e.collection);
         if (!collection) {
-          return Errors.ErrCollectionNotFound;
+          // Keep diagnostics per request, never mutate the shared error.
+          const registered = [...this.collections.keys()].join(", ") || "<none>";
+          return Object.assign(new Error(
+            `${Errors.ErrCollectionNotFound.message}: ${JSON.stringify(e.collection)} (registered: ${registered})`,
+          ), { code: "ERR_COLLECTION_NOT_FOUND", collection: e.collection });
         }
       }
       return;

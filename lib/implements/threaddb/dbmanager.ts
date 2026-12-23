@@ -1334,6 +1334,11 @@ export class DBManager {
       if (openDB) {
         const existing = await this.network.getThread(tID);
         if (existing.key?.toString() !== threadKey.toString()) throw new Error("Database key mismatch");
+        // An interrupted initial pull can reopen with only the persisted schemas.
+        // Match snapshot reopen: schema migrations belong to initUserDB, not a pull.
+        for (const config of collectionInfos) {
+          if (!openDB.collections.has(config.name)) await openDB.newCollection(config);
+        }
         if (block) {
           await this.network.pullThread(tID, pullThreadBackgroundTimeout, {});
           const pending = new Key("/initial-pull-v1");
