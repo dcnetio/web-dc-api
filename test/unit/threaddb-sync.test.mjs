@@ -54,9 +54,21 @@ function methods(fileFor, className, names, dependencies = {}) {
     }
   }
   const cls = ast.statements.find((node) => ts.isClassDeclaration(node) && node.name.text === className);
+  const dependencyAliases = {};
   const members = names.map((name) => {
     const member = cls.members.find((node) => node.name?.text === name);
     assert.ok(member, `${className}.${name} exists in ${file}`);
+    // Rollup's numeric suffixes change when the bundle's dependencies change.
+    const collectAliases = (node) => {
+      if (ts.isIdentifier(node)) {
+        const match = /^(.*)\$\d+$/.exec(node.text);
+        if (match && Object.hasOwn(dependencies, match[1])) {
+          dependencyAliases[node.text] = dependencies[match[1]];
+        }
+      }
+      ts.forEachChild(node, collectAliases);
+    };
+    collectAliases(member);
     return member.getText(ast);
   });
   const compiled = ts.transpileModule(`class Subject { ${members.join('\n')} }`, {
@@ -69,6 +81,7 @@ function methods(fileFor, className, names, dependencies = {}) {
     console: quietConsole, CoreActionType: { Create: 0, Save: 1, Delete: 2 },
     newRecord: toThreadRecord,
     ...cborBindings,
+    ...dependencyAliases,
     ...dependencies,
   });
 }
@@ -651,7 +664,7 @@ for (const [variant, fileFor] of variants) {
       ...(variant === 'cjs' ? { peerId: { peerIdFromPrivateKey: () => id('writer') } } : { peerIdFromPrivateKey: () => id('writer') }),
       pullThreadBackgroundTimeout: 1,
       isExpectedThreadDBAbsence: err => err.message === 'db not found',
-      [variant === 'source' ? 'Errors' : 'Errors$6']: {
+      Errors: {
         ErrorThreadIDValidation: new Error('invalid thread'), ErrDBNotFound: new Error('db not found'),
       },
     });
