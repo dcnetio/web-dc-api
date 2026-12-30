@@ -11,8 +11,8 @@ import { createLibp2p, Libp2p } from "libp2p";
 import { identify, identifyPush } from "@libp2p/identify";
 import { peerIdFromString } from "@libp2p/peer-id";
 
-import { yamux } from "@chainsafe/libp2p-yamux";
-import { noise } from "@chainsafe/libp2p-noise";
+import { yamux } from "@libp2p/yamux";
+import { noise } from "@libp2p/noise";
 import type { Multiaddr } from "@multiformats/multiaddr";
 import { kadDHT } from "@libp2p/kad-dht";
 import { loadKeyPair, saveKeyPair, getPeerIdString } from "../util/utils";

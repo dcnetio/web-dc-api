@@ -43,13 +43,28 @@ function methods(fileFor, className, names, dependencies = {}) {
     parsed.set(file, ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true));
   }
   const ast = parsed.get(file);
-  const cborBindings = {};
+  // External imports can be renamed by Rollup (e.g. Key vs. Key$1).
+  // Bind the extracted methods by module identity, not generated suffixes.
+  const modules = new Map([
+    ['@ipld/dag-cbor', dagCBOR],
+    ['interface-datastore', { Key }],
+    ['multibase', { decode: dependencies.multibaseDecode }],
+  ]);
+  const importBindings = {};
   for (const statement of ast.statements) {
-    if (!ts.isImportDeclaration(statement) || statement.moduleSpecifier.text !== '@ipld/dag-cbor') continue;
-    const bindings = statement.importClause?.namedBindings;
-    if (bindings && ts.isNamedImports(bindings)) {
-      for (const binding of bindings.elements) {
-        cborBindings[binding.name.text] = dagCBOR[binding.propertyName?.text ?? binding.name.text];
+    if (ts.isImportDeclaration(statement)) {
+      const module = modules.get(statement.moduleSpecifier.text);
+      const bindings = statement.importClause?.namedBindings;
+      if (module && bindings && ts.isNamedImports(bindings)) {
+        for (const binding of bindings.elements) {
+          importBindings[binding.name.text] = module[binding.propertyName?.text ?? binding.name.text];
+        }
+      }
+    } else if (ts.isVariableStatement(statement)) {
+      for (const { name, initializer } of statement.declarationList.declarations) {
+        if (!initializer || !ts.isCallExpression(initializer) || initializer.expression.text !== 'require') continue;
+        const module = modules.get(initializer.arguments[0]?.text);
+        if (module) importBindings[name.text] = module;
       }
     }
   }
@@ -80,7 +95,7 @@ function methods(fileFor, className, names, dependencies = {}) {
     AbortController, TextEncoder, TextDecoder, Uint8Array, Error, Promise, setTimeout, clearTimeout,
     console: quietConsole, CoreActionType: { Create: 0, Save: 1, Delete: 2 },
     newRecord: toThreadRecord,
-    ...cborBindings,
+    ...importBindings,
     ...dependencyAliases,
     ...dependencies,
   });
@@ -568,7 +583,7 @@ for (const [variant, fileFor] of variants) {
       [variant === 'source' ? 'ThreadDb' : 'DB']: factory,
       LineReader: class { async readLine() { return 'encoded-log'; } },
       [variant === 'source' ? 'net_pb' : 'net$1']: { pb: { Log: { decode: () => ({ ID: [1] }) } } },
-      ...(variant === 'source' ? { multibaseDecode: () => new Uint8Array() } : { srcExports: { decode: () => new Uint8Array() } }),
+      multibaseDecode: () => new Uint8Array(),
     });
     const manager = new Manager();
     const addr = { id: id('thread') };
@@ -601,7 +616,7 @@ for (const [variant, fileFor] of variants) {
     const Adapter = methods(fileFor, 'IDBDatastoreAdapter', ['newTransactionExtended']);
     const { adapter, data } = memoryStore(Adapter);
     const Manager = methods(fileFor, 'DBManager', ['importDBStateFromReader'], {
-      ...(variant === 'source' ? { multibaseDecode: json } : { srcExports: { decode: json } }),
+      multibaseDecode: json,
     });
     const manager = new Manager();
     const documentKey = '/db/collection/ai_chat_list/deleted';
@@ -635,7 +650,7 @@ for (const [variant, fileFor] of variants) {
     const Adapter = methods(fileFor, 'IDBDatastoreAdapter', ['newTransactionExtended']);
     const { adapter } = memoryStore(Adapter);
     const Manager = methods(fileFor, 'DBManager', ['importDBStateFromReader'], {
-      ...(variant === 'source' ? { multibaseDecode: json } : { srcExports: { decode: json } }),
+      multibaseDecode: json,
     });
     const manager = new Manager();
     const markers = [];
@@ -660,7 +675,7 @@ for (const [variant, fileFor] of variants) {
     }
     const Manager = methods(fileFor, 'DBManager', ['syncDBFromDC', 'getDBInfo', 'pullInitial'], {
       SymmetricKey: { fromString: value => value },
-      [variant === 'source' ? 'ThreadKey' : 'Key$1']: ThreadKey,
+      [variant === 'source' ? 'ThreadKey' : 'Key']: ThreadKey,
       ...(variant === 'cjs' ? { peerId: { peerIdFromPrivateKey: () => id('writer') } } : { peerIdFromPrivateKey: () => id('writer') }),
       pullThreadBackgroundTimeout: 1,
       isExpectedThreadDBAbsence: err => err.message === 'db not found',
@@ -703,7 +718,7 @@ for (const [variant, fileFor] of variants) {
       [variant === 'source' ? 'ThreadDb' : 'DB']: { newDB: async () => localDB },
       LineReader: class { async readLine() { return 'encoded-log'; } },
       [variant === 'source' ? 'net_pb' : 'net$1']: { pb: { Log: { decode: () => ({ ID: [1] }) } } },
-      ...(variant === 'source' ? { multibaseDecode: () => new Uint8Array() } : { srcExports: { decode: () => new Uint8Array() } }),
+      multibaseDecode: () => new Uint8Array(),
     });
     const manager = new Manager();
     manager.dbs = new Map();
@@ -738,7 +753,7 @@ for (const [variant, fileFor] of variants) {
     const Adapter = methods(fileFor, 'IDBDatastoreAdapter', ['newTransactionExtended']);
     const { adapter, data } = memoryStore(Adapter);
     const Manager = methods(fileFor, 'DBManager', ['importDBStateFromReader'], {
-      ...(variant === 'source' ? { multibaseDecode: json } : { srcExports: { decode: json } }),
+      multibaseDecode: json,
     });
     const manager = new Manager();
     const markers = [];
