@@ -1,6 +1,12 @@
 name: Publish package on version bump
 
 on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '确认要发布的 main 当前版本号（例如 0.4.12，不带 v）'
+        required: true
+        type: string
   push:
     branches:
       - main
@@ -10,10 +16,11 @@ on:
 
 concurrency:
   group: publish-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   publish:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: write # ⚠️ 改为 write，因为创建 Release 需要写权限
@@ -37,10 +44,20 @@ jobs:
 
       - name: Check version bump
         id: check
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
           set -e
           CUR_VERSION=$(node -pe "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")
-          PUBLISHED_VERSION=$(npm view web-dc-api version 2>/dev/null || echo "0.0.0")
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$REQUESTED_VERSION" != "$CUR_VERSION" ]]; then
+            echo "::error::Expected version $CUR_VERSION on main"
+            exit 1
+          fi
+          PUBLISHED_VERSION=$(npm view web-dc-api@latest version --registry=https://registry.npmjs.org)
+          if [[ ! "$PUBLISHED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Cannot verify the latest npm version"
+            exit 1
+          fi
           echo "Published version: $PUBLISHED_VERSION"
           echo "Current version:   $CUR_VERSION"
           IS_GREATER=$(node -e "
@@ -60,7 +77,8 @@ jobs:
         run: |
           npm ci
           npm test
-          npm run build
+          # Rollup 压缩 UMD 并生成 source map 时可能超过默认的 4 GiB 堆上限。
+          NODE_OPTIONS=--max-old-space-size=8192 npm run build
           DCAPI_TEST_BUILDS=1 node --test test/unit/threaddb-sync.test.mjs
           bash scripts/check-browser-compat.sh
 
