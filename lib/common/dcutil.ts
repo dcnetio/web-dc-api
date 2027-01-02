@@ -1,6 +1,6 @@
 import { ChainUtil } from "./chain";
 import { multiaddr } from "@multiformats/multiaddr";
-import { IDBDatastore } from "datastore-idb";
+import { RecoveringIDBDatastore } from "./recovering-idb";
 import { IDBBlockstore } from "blockstore-idb";
 import { keys } from "@libp2p/crypto";
 import { circuitRelayTransport } from "@libp2p/circuit-relay-v2";
@@ -1035,7 +1035,7 @@ export class DcUtil {
   };
 
   _createHeliaNode = async (): Promise<Helia<Libp2p>> => {
-    const datastore = new IDBDatastore("helia-meta" + this.nodeNamespace);
+    const datastore = new RecoveringIDBDatastore("helia-meta" + this.nodeNamespace);
     await datastore.open();
     const blockstore = new IDBBlockstore("helia-blocks" + this.nodeNamespace);
     await blockstore.open();

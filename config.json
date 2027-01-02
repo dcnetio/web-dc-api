@@ -1,5 +1,5 @@
 {
-  "baseUrl": "/v0_1_19",
+  "baseUrl": "/v0_1_22",
   "walletOrigin": "https://localhost.baybird.cn:3001",
   "payProtocol": "/dc/pay/1.0.0"
 }

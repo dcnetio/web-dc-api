@@ -1,3 +1,4 @@
+import { dedupeUmd } from './scripts/dedupe-umd.mjs';
 import resolve from "@rollup/plugin-node-resolve";
 import commonjs from "@rollup/plugin-commonjs";
 import typescript from "@rollup/plugin-typescript";
@@ -148,7 +149,6 @@ const getResolveConfig = (isBrowser = true) => ({
     ? ["module", "browser", "import", "default"]
     : ["module", "import", "default"],
   mainFields: ["module", "browser", "main"],
-  // 🔧 确保正确解析 uint8arrays
   dedupe: ["uint8arrays"],
   // 🔧 为浏览器环境提供替代方案
   alias: isBrowser ? {
@@ -243,6 +243,51 @@ const onwarn = (warning, warn) => {
 };
 
 export default [
+  // 先构建内存占用最高的 UMD，避免压缩时还保留 ESM、CJS 的编译缓存。
+  // UMD格式
+  // ⚠️ 变更：开启 SourceMap (虽然会被压缩，但有 Map 文件)
+  {
+    input: "lib/index.ts",
+    output: {
+      file: "dist/dc.min.js",
+      format: "umd",
+      name: GLOBAL_NAME,
+      sourcemap: true, // ✅ 开启 Source Map
+      intro: `var global = typeof window !== 'undefined' ? window : this;`,
+      globals: {
+        "grpc-libp2p-client": "GrpcLibp2pClient",
+      },
+      inlineDynamicImports: true,
+      exports: "auto",
+    },
+    external: ["grpc-libp2p-client"],
+    onwarn,
+    plugins: [
+      // UMD需要inject插件提供process和buffer
+      inject({
+        process: ["process", "process"],
+        Buffer: ["buffer", "Buffer"],
+      }),
+      dedupeUmd(),
+      resolve({
+        ...getResolveConfig(true),
+        dedupe: [], // UMD 由 dedupeUmd 按版本合并，保留 uint8arrays 5 和 6。
+        paths: ["node_modules", "../"],
+      }),
+      commonjs(getCommonJSConfig()),
+      typescript({
+        tsconfig: "./tsconfig.json",
+        declaration: false,
+        declarationMap: false,
+        outDir: "dist",
+        sourceMap: true, // ✅ 确保 TS 编译生成 Map
+      }),
+      ...basePlugins,
+      umdCompressionPlugin, // ✅ 只在 UMD/Min 版本保留强压缩
+      copyServiceWorkerPlugin,
+    ],
+  },
+
   // ESM格式 - 优化的代码拆分
   // ⚠️ 变更：开启 SourceMap，关闭压缩
   {
@@ -326,48 +371,6 @@ export default [
       dts({
         tsconfig: "./tsconfig.json",
       }),
-    ],
-  },
-
-  // UMD格式
-  // ⚠️ 变更：开启 SourceMap (虽然会被压缩，但有 Map 文件)
-  {
-    input: "lib/index.ts",
-    output: {
-      file: "dist/dc.min.js",
-      format: "umd",
-      name: GLOBAL_NAME,
-      sourcemap: true, // ✅ 开启 Source Map
-      intro: `var global = typeof window !== 'undefined' ? window : this;`,
-      globals: {
-        "grpc-libp2p-client": "GrpcLibp2pClient",
-      },
-      inlineDynamicImports: true,
-      exports: "auto",
-    },
-    external: ["grpc-libp2p-client"],
-    onwarn,
-    plugins: [
-      // UMD需要inject插件提供process和buffer
-      inject({
-        process: ["process", "process"],
-        Buffer: ["buffer", "Buffer"],
-      }),
-      resolve({
-        ...getResolveConfig(true),
-        paths: ["node_modules", "../"],
-      }),
-      commonjs(getCommonJSConfig()),
-      typescript({
-        tsconfig: "./tsconfig.json",
-        declaration: false,
-        declarationMap: false,
-        outDir: "dist",
-        sourceMap: true, // ✅ 确保 TS 编译生成 Map
-      }),
-      ...basePlugins,
-      umdCompressionPlugin, // ✅ 只在 UMD/Min 版本保留强压缩
-      copyServiceWorkerPlugin,
     ],
   },
 ];
