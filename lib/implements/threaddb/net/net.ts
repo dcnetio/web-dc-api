@@ -2197,16 +2197,39 @@ export class Network implements Net {
     return rec;
   }
 
-  private async restorePendingPushes(tid: ThreadID, logs: IThreadLogInfo[]): Promise<void> {
-    if (!this.server) return;
+  /** Resume only the current open thread, without initiating a full edge exchange. */
+  async resumePendingPushes(tid: ThreadID): Promise<number> {
+    const [connector] = this.getConnector(tid);
+    const owner = this.context.publicKey;
+    const check = () => {
+      if (!connector || connector.closed || this.getConnector(tid)[0] !== connector ||
+          this.context.publicKey !== owner || !this.server)
+        throw new Error("ThreadDB connection changed or unavailable");
+    };
+    check();
+    const info = await this.logstore.getThread(tid);
+    check();
+    return this.restorePendingPushes(tid, info.logs, check);
+  }
+
+  private async restorePendingPushes(
+    tid: ThreadID, logs: IThreadLogInfo[], check?: () => void,
+  ): Promise<number> {
+    if (!this.server) return 0;
     const local = new Map(logs.filter(log => log.privKey || log.managed)
       .map(log => [log.id.toString(), log.id]));
-    if (local.size === 0) return;
-    for (const { logId, head } of await this.logstore.headBook.pendingPushes(tid)) {
+    if (local.size === 0) return 0;
+    const pending = await this.logstore.headBook.pendingPushes(tid);
+    check?.();
+    let count = 0;
+    for (const { logId, head } of pending) {
       const lid = local.get(logId);
-      if (lid && head.id) this.queuePush(tid, lid, head.id, head.counter);
+      if (!lid || !head.id) continue;
+      count++;
+      this.queuePush(tid, lid, head.id, head.counter);
     }
     if (this.pushQueue.size) this.startPushWorker();
+    return count;
   }
 
   private queuePush(tid: ThreadID, lid: PeerId, cid: CID, counter: number, rec?: IRecord) {
@@ -2420,12 +2443,18 @@ export class Network implements Net {
         peers = extPeers;
       }
 
-      // 与对等点交换,只要一个成功就返回
+      // Explicit sync requires a reply for this thread from at least one replica.
+      // Use the same configured peer set as pullThreadDeal.
+      let failure: unknown = new Error("No peers available for database synchronization");
       for (const pid of peers) {
-        // 使用异步方式处理交换，不等待完成
-        await this.exchangeWithPeer(pid, tid);
-        break;
+        try {
+          await this.exchangeWithPeer(pid, tid);
+          return;
+        } catch (error) {
+          failure = error;
+        }
       }
+      throw failure;
     } catch (err) {
       throw new Error(
         `Exchange failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -2439,16 +2468,10 @@ export class Network implements Net {
    * @param tid threaddb ID
    */
   private async exchangeWithPeer(pid: PeerId, tid: ThreadID): Promise<void> {
-    try {
-      const [client, _] = await this.getClient(pid);
-      if (!client) {
-        return;
-      }
-      const dbClient = new DBClient(client, this.dc, this, this.logstore);
-      await dbClient.exchangeEdges([tid]);
-    } catch (err) {
-      throw err;
-    }
+    const [client, error] = await this.getClient(pid);
+    if (error || !client) throw error || new Error("ThreadDB peer unavailable");
+    const dbClient = new DBClient(client, this.dc, this, this.logstore);
+    await dbClient.exchangeEdges([tid]);
   }
 
   /**

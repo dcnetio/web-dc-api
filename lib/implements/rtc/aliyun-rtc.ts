@@ -1,3 +1,4 @@
+import { rtmAckId } from '../../modules/rtm-ack';
 import { IRTCOperations, IRTCAuthInfo, IRTCJoinRoomOptions, IRTCMember, IRTCStreamConfig, RTCChannelInviteMessage, IRTCCameraDevice, IRTCScreenShareConfig, RTCGenericEventCallback, RTC_VIDEO_PROFILES, DEFAULT_RTC_VIDEO_PROFILE } from '../../interfaces/rtc-interface';
 import DingRTC from 'dingrtc';
 import RTM from '@dingrtc/rtm';
@@ -755,7 +756,7 @@ export class AliyunRTCOperations implements IRTCOperations {
       console.warn('Message length exceeds 4KB, might fail to send via RTM.');
     }
     
-    const msgHash = Array.from(encodedMsg.slice(0, 16)).map(b => b.toString(16).padStart(2, '0')).join('');
+    const msgHash = requireAck ? rtmAckId(encodedMsg) : "";
     const ackKey = `${userId}_${msgHash}`;
 
     return new Promise<'success' | 'offline' | 'failed'>(async (resolve, reject) => {
@@ -785,14 +786,12 @@ export class AliyunRTCOperations implements IRTCOperations {
         }
       };
 
-      if (!this.pendingAcks.has(ackKey)) {
-        this.pendingAcks.set(ackKey, new Set());
+      // Legacy prefix-only receipts cannot safely acknowledge a room command.
+      if (requireAck) {
+        if (!this.pendingAcks.has(ackKey)) this.pendingAcks.set(ackKey, new Set());
+        this.pendingAcks.get(ackKey)!.add(finish);
+        timeoutId = setTimeout(() => finish(false), 3000);
       }
-      this.pendingAcks.get(ackKey)!.add(finish);
-
-      timeoutId = setTimeout(() => {
-        finish(false);
-      }, 3000);
 
       try {
         const clientToUse = this.rtmClient;
@@ -800,16 +799,15 @@ export class AliyunRTCOperations implements IRTCOperations {
         if (clientToUse && typeof clientToUse.publish === 'function' && clientToUse.publish.length > 1) {
           await clientToUse.publish(currentChannelId, encodedMsg, userId);
         } else {
-          const clientToUse = this.rtmClient;
-          if (clientToUse) {
-             await clientToUse.publish({
-               topic: currentChannelId,
-               uid: userId,
-               message: encodedMsg,
-               qos: requireAck ? 1 : 0,
-             });
-          }
+          if (!clientToUse) throw new Error("RTM disconnected");
+          await clientToUse.publish({
+            topic: currentChannelId,
+            uid: userId,
+            message: encodedMsg,
+            qos: requireAck ? 1 : 0,
+          });
         }
+        if (!requireAck) finish(true);
       } catch (e: any) {
         finish(false, e);
       }
@@ -962,7 +960,7 @@ export class AliyunRTCOperations implements IRTCOperations {
         if (event.publisher && event.publisher !== this.authInfo?.userId) {
            try {
               const msgContent = this.textEncoder.encode(decodedMessage);
-              const hashId = Array.from(msgContent.slice(0, 16)).map((b: any) => b.toString(16).padStart(2, '0')).join('');
+              const hashId = rtmAckId(msgContent);
               const ackStr = `__DC_ACK__:${hashId}`;
               const encodedAck = this.textEncoder.encode(ackStr);
               if (typeof rtmClient.publish === 'function' && rtmClient.publish.length > 1) {
@@ -1041,7 +1039,7 @@ export class AliyunRTCOperations implements IRTCOperations {
         if (event.uid && event.uid !== this.authInfo?.userId && !event.broadcast) {
            try {
               const msgContent = this.textEncoder.encode(decodedMessage);
-              const hashId = Array.from(msgContent.slice(0, 16)).map((b: any) => b.toString(16).padStart(2, '0')).join('');
+              const hashId = rtmAckId(msgContent);
               const ackStr = `__DC_ACK__:${hashId}`;
               const encodedAck = this.textEncoder.encode(ackStr);
               if (typeof rtmClient.publish === 'function' && rtmClient.publish.length > 1) {

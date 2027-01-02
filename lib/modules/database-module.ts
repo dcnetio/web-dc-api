@@ -356,6 +356,13 @@ export class DatabaseModule implements DCModule, IDatabaseOperations {
     return this.context.dbManager?.pendingHistoryRepair(thread);
   }
 
+  async resumePendingPushes(thread: string): Promise<number> {
+    this.assertInitialized();
+    const manager = this.context.dbManager;
+    if (!manager) throw new Error("数据库管理器未初始化");
+    return manager.resumePendingPushes(thread);
+  }
+
   async historyComplete(thread: string): Promise<boolean> {
     return !!await this.context.dbManager?.historyComplete(thread);
   }
@@ -411,7 +418,8 @@ export class DatabaseModule implements DCModule, IDatabaseOperations {
     if (!this.context.dbManager) {
       throw new Error("数据库管理器未初始化");
     }
-      await this.context.dbManager.syncDBToDC(tId);
+      const syncError = await this.context.dbManager.syncDBToDC(tId);
+      if (syncError) return syncError;
       logger.info(`同步数据库 ${tId} 到DC成功`);
       return null;
     } catch (error) {

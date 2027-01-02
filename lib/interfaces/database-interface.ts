@@ -91,6 +91,9 @@ export interface IDatabaseOperations {
    * @returns 错误信息或null表示成功
    */
   syncDBToDC(tId: string): Promise<Error | null>;
+
+  /** Requeue committed local records. The count includes in-flight records, not delivery receipts. */
+  resumePendingPushes?(thread: string): Promise<number>;
   
 
 

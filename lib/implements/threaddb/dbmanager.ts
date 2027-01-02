@@ -1420,6 +1420,10 @@ export class DBManager {
     return this.network.pendingHistoryRepair(thread);
   }
 
+  async resumePendingPushes(thread: string): Promise<number> {
+    return this.network.resumePendingPushes(ThreadID.fromString(thread));
+  }
+
   async historyComplete(thread: string): Promise<boolean> {
     return this.network.historyComplete(ThreadID.fromString(thread));
   }

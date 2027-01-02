@@ -177,7 +177,7 @@ export class DBClient {
             err.message !== "No address edge" &&
             err.message !== "No heads edge"
           ) {
-            console.warn(`Getting local edges for ${tid} failed:`, err);
+            throw err;
           } else {
             body.threads.push({
               threadID: tid.toBytes(),
@@ -198,86 +198,65 @@ export class DBClient {
       // 创建gRPC客户端
       const grpcClient = new DBGrpcClient(this.client, this.net);
 
-      // 发送请求并设置超时
-      const timeout = 30000; // 30s timeout
-      const abortController = new AbortController();
-      const timeoutId = setTimeout(() => abortController.abort(), timeout);
+      // 发送交换边缘请求
+      const reply = await grpcClient.exchangeEdges(req);
 
-      try {
-        // 发送交换边缘请求
-        const reply = await grpcClient.exchangeEdges(req);
+      // Unknown threads can produce an empty reply. Never apply a different
+      // thread's response or report a pull-only fallback as successful sync.
+      const pending = new Set(body.threads.map(entry => Array.from(entry.threadID!).join(",")));
+      for (const edge of reply.edges || []) {
+        if (!edge.threadID || !pending.delete(Array.from(edge.threadID).join(",")))
+          throw new Error("Unexpected thread in edge exchange");
+      }
+      if (pending.size) throw new Error("Missing thread in edge exchange");
+      // 处理响应
+      let processResponseCount = 0;
+      for (const edge of reply.edges || []) {
+        processResponseCount++;
+        // 处理响应的操作比较重（涉及数据库读写和可能的网络请求），每处理5个就让出一次
+        if (processResponseCount % 5 === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
 
-        // 处理响应
-        let processResponseCount = 0;
-        for (const edge of reply.edges || []) {
-          processResponseCount++;
-          // 处理响应的操作比较重（涉及数据库读写和可能的网络请求），每处理5个就让出一次
-          if (processResponseCount % 5 === 0) {
-            await new Promise((resolve) => setTimeout(resolve, 0));
-          }
-
-          if (!edge.threadID) continue;
-          const tid = ThreadID.fromBytes(edge.threadID);
-          // 获取本地可能已更新的边缘
-          let addrEdgeLocal = 0n,
-            headsEdgeLocal = 0n;
-          try {
-            const localEdges = await this.localEdges(tid);
-            addrEdgeLocal = localEdges.addrEdge;
-            headsEdgeLocal = localEdges.headsEdge;
-          } catch (err: any) {
-            // 允许本地边缘为空
-            if (
-              err.message !== "No address edge" &&
-              err.message !== "No heads edge"
-            ) {
-              console.warn(
-                `Second retrieval of local edges for ${tid} failed:`,
-                err
-              );
-              continue;
-            }
-          }
-          let needPush = false;
-          // 检查地址边缘是否有更新
-          const responseAddrEdge = BigInt(edge.addressEdge?.toString() ?? "0");
-          if (responseAddrEdge !== 0n && responseAddrEdge !== addrEdgeLocal) {
-            // 调度日志更新
-            await this.scheduleUpdateLogs(tid);
-            needPush = true;
-            console.debug(`Log information update for thread ${tid} scheduled`);
-          }
-          // 检查头部边缘是否有更新
-          const responseHeadEdge = BigInt(edge.headsEdge?.toString() ?? "0");
-          if (responseHeadEdge !== 0n && responseHeadEdge !== headsEdgeLocal) {
-            // 调度记录更新
-            await this.scheduleUpdateRecords(tid);
-            needPush = true;
-            console.debug(`Record update for thread ${tid} scheduled`);
-          }
-          if (needPush || (responseHeadEdge === 0n && headsEdgeLocal !== 0n)) {
-            //将本地的所有log的head都上报给对等点
-            await this.pushLogsHeadToPeer(tid);
+        if (!edge.threadID) continue;
+        const tid = ThreadID.fromBytes(edge.threadID);
+        // 获取本地可能已更新的边缘
+        let addrEdgeLocal = 0n,
+          headsEdgeLocal = 0n;
+        try {
+          const localEdges = await this.localEdges(tid);
+          addrEdgeLocal = localEdges.addrEdge;
+          headsEdgeLocal = localEdges.headsEdge;
+        } catch (err: any) {
+          // 允许本地边缘为空
+          if (
+            err.message !== "No address edge" &&
+            err.message !== "No heads edge"
+          ) {
+            throw err;
           }
         }
-      } catch (err: any) {
-        // 处理特殊错误码
-        if (err.code === "UNIMPLEMENTED") {
-          console.debug(
-            `Peer doesn't support edge exchange, falling back to direct record pulling`
-          );
-          for (const tid of threadIds) {
-            await this.scheduleUpdateRecords(tid);
-            console.debug(`Record update for thread ${tid} scheduled`);
-          }
-          return;
-        } else if (err.code === "UNAVAILABLE") {
-          console.debug(`Peer unavailable, skip edge exchange`);
-          return;
+        let needPush = false;
+        // 检查地址边缘是否有更新
+        const responseAddrEdge = BigInt(edge.addressEdge?.toString() ?? "0");
+        if (responseAddrEdge !== 0n && responseAddrEdge !== addrEdgeLocal) {
+          // 调度日志更新
+          await this.scheduleUpdateLogs(tid);
+          needPush = true;
+          console.debug(`Log information update for thread ${tid} scheduled`);
         }
-        throw err;
-      } finally {
-        clearTimeout(timeoutId);
+        // 检查头部边缘是否有更新
+        const responseHeadEdge = BigInt(edge.headsEdge?.toString() ?? "0");
+        if (responseHeadEdge !== 0n && responseHeadEdge !== headsEdgeLocal) {
+          // 调度记录更新
+          await this.scheduleUpdateRecords(tid);
+          needPush = true;
+          console.debug(`Record update for thread ${tid} scheduled`);
+        }
+        if (needPush || (responseHeadEdge === 0n && headsEdgeLocal !== 0n)) {
+          //将本地的所有log的head都上报给对等点
+          await this.pushLogsHeadToPeer(tid);
+        }
       }
     } catch (err: any) {
       throw new Error(
@@ -293,9 +272,7 @@ export class DBClient {
     const logs = await this.logstore.getManagedLogs(tid);
     //提取出serviceKey
     const serviceKey = await this.logstore.keyBook.serviceKey(tid);
-    if (!serviceKey) {
-      return;
-    }
+    if (!serviceKey) throw new Error("Missing service key for thread sync");
     const sk = SymmetricKey.fromSymKey(serviceKey);
     let logCount = 0;
     for (const log of logs) {
@@ -318,9 +295,8 @@ export class DBClient {
             sk,
             true
           );
-          if (rec) {
-            await this.pushRecordToPeer(tid, log.id, rec, headToPush.counter);
-          }
+          if (!rec) throw new Error("Missing local record for thread sync");
+          await this.pushRecordToPeer(tid, log.id, rec, headToPush.counter);
         }
       }
     }

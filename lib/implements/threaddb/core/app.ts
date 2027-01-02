@@ -88,6 +88,7 @@ export interface LocalEvent {
 export interface Net extends net_Net {  
   repairHistory(id: ThreadID): Promise<boolean>
   pendingHistoryRepair(thread: string): Promise<boolean> | undefined
+  resumePendingPushes(id: ThreadID): Promise<number>
   historyComplete(id: ThreadID): Promise<boolean>
   markSnapshotComplete(id: ThreadID): Promise<void>
   bstore: Blocks;

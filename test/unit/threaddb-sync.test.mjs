@@ -496,7 +496,7 @@ for (const [variant, fileFor] of variants) {
     let now = 0, online = false;
     const pending = new Map([['a', 1], ['b', 2]]);
     const sent = [], loaded = [];
-    const Network = methods(fileFor, 'Network', ['restorePendingPushes', 'startPushWorker', 'queuePush', 'insertPush'], {
+    const Network = methods(fileFor, 'Network', ['resumePendingPushes', 'restorePendingPushes', 'startPushWorker', 'queuePush', 'insertPush'], {
       SymmetricKey: { fromSymKey: key => key },
       async GetRecord(_dag, cid, _key, local) {
         assert.equal(local, true);
@@ -533,9 +533,13 @@ for (const [variant, fileFor] of variants) {
     assert.equal(sent.length, 12);
     online = true;
     const reconnected = reopen();
-    await resume(reconnected);
+    const connector = {};
+    reconnected.context = { publicKey: {} };
+    reconnected.getConnector = () => [connector, true];
+    reconnected.logstore.getThread = async () => ({ logs: [{ id: id('log'), managed: true }] });
+    assert.equal(await reconnected.resumePendingPushes(id('t')), 2);
     await working.promise;
-    await resume(reconnected);
+    assert.equal(await reconnected.resumePendingPushes(id('t')), 2);
     assert.equal(pending.size, 2);
     first.resolve();
     await tick();
@@ -543,6 +547,13 @@ for (const [variant, fileFor] of variants) {
     assert.deepEqual(loaded, ['a', 'b', 'a', 'b']);
     assert.equal(reconnected.pushKeys.size, 0);
     assert.equal(pending.size, 0);
+    assert.equal(await reconnected.resumePendingPushes(id('t')), 0);
+    reconnected.logstore.headBook.pendingPushes = async () => {
+      reconnected.context.publicKey = {};
+      return [{ logId: 'log', head: { id: id('late'), counter: 3 } }];
+    };
+    await assert.rejects(reconnected.resumePendingPushes(id('t')), /connection changed/);
+    assert.equal(reconnected.pushKeys.size, 0);
   });
 
   test(`${variant} a failed local DB probe never starts a snapshot restore`, async () => {
@@ -1078,6 +1089,23 @@ for (const [variant, fileFor] of variants) {
     assert.equal(reads, count);
     assert.equal(peak, 4);
     assert.equal(dispatches, Math.ceil(count / 32));
+  });
+
+  test(`${variant} public sync propagates returned and thrown exchange errors`, async () => {
+    const DatabaseModule = methods(fileFor, 'DatabaseModule', ['syncDBToDC'], {
+      [variant === 'source' ? 'logger' : 'logger$9']: { ...quietConsole, info() {} },
+    });
+    const database = new DatabaseModule();
+    database.assertInitialized = () => {};
+    database.initDBManager = async () => {};
+    const failure = new Error('offline');
+    const manager = { syncDBToDC: async () => failure };
+    database.context = { dbManager: manager };
+    assert.equal(await database.syncDBToDC('thread'), failure);
+    manager.syncDBToDC = async () => { throw failure; };
+    assert.equal(await database.syncDBToDC('thread'), failure);
+    manager.syncDBToDC = async () => null;
+    assert.equal(await database.syncDBToDC('thread'), null);
   });
 
   test(`${variant} public refresh preserves returned and thrown synchronization errors`, async () => {
@@ -2203,4 +2231,51 @@ test('resuming initial sync waits for current schemas and keeps the marker on fa
   assert.equal(await resume(true), failure);
   assert.equal(await resume(false), failure);
   assert.deepEqual(events, []);
+});
+
+test('explicit thread sync requires one successful replica and retries a failed first peer', async () => {
+  const calls = [];
+  const Network = methods(variants[0][1], 'Network', ['exchange', 'exchangeWithPeer'], {
+    DBClient: class {
+      constructor(peer) { this.peer = peer; }
+      async exchangeEdges() {
+        calls.push(this.peer);
+        if (this.peer === 'offline') throw new Error('offline');
+      }
+    },
+  });
+  const network = new Network();
+  let peers = [];
+  network.logstore = { getThread: async () => ({ logs: [] }) };
+  network.restorePendingPushes = async () => {};
+  network.uniquePeers = async () => [];
+  network.getPeers = async () => peers;
+  network.getClient = async peer => peer === 'missing' ? [null, new Error('unreachable')] : [peer, null];
+  const sync = () => network.exchange(id('thread'));
+  await assert.rejects(sync(), /No peers/);
+  peers = ['missing'];
+  await assert.rejects(sync(), /unreachable/);
+  peers = ['missing', 'offline', 'ok', 'extra'];
+  await sync();
+  assert.deepEqual(calls, ['offline', 'ok']);
+});
+
+test('thread exchange rejects missing, unrelated and unavailable replies before applying edges', async () => {
+  let reply;
+  const Client = methods(variants[0][1], 'DBClient', ['exchangeEdges'], {
+    Long: { fromString: BigInt }, net_pb: { pb: { ExchangeEdgesRequest: class {} } },
+    DBGrpcClient: class { async exchangeEdges() { return reply(); } },
+  });
+  const client = new Client();
+  client.client = { p2pNode: {} };
+  client.localEdges = async () => ({ headsEdge: 1n, addrEdge: 0n });
+  const sync = () => client.exchangeEdges([{ toBytes: () => Uint8Array.of(1) }]);
+  reply = () => ({ edges: [] });
+  await assert.rejects(sync(), /Missing thread/);
+  reply = () => ({ edges: [{ threadID: [2] }] });
+  await assert.rejects(sync(), /Unexpected thread/);
+  for (const code of ['UNAVAILABLE', 'UNIMPLEMENTED']) {
+    reply = () => { throw Object.assign(new Error(code), { code }); };
+    await assert.rejects(sync(), new RegExp(code));
+  }
 });
