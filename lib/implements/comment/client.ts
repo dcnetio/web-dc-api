@@ -326,9 +326,7 @@ export class CommentClient {
           messageBytes,
           30000
         );
-        console.log("DeleteThemeObj reply", reply);
         const decoded = dcnet.pb.DeleteThemeObjReply.decode(reply);
-        console.log("DeleteThemeObj decoded", decoded);
         return decoded.flag;
       }
       console.warn("DeleteThemeObj error:", error);
@@ -364,9 +362,7 @@ export class CommentClient {
         messageBytes,
         30000
       );
-      console.log("AddThemeSpace reply", reply);
       const decoded = dcnet.pb.AddThemeSpaceReply.decode(reply);
-      console.log("AddThemeSpace decoded", decoded);
       return decoded.flag;
     } catch (error: any) {
       if (error.message.indexOf(Errors.INVALID_TOKEN.message) != -1) {
@@ -392,9 +388,7 @@ export class CommentClient {
           messageBytes,
           30000
         );
-        console.log("AddThemeSpace reply", reply);
         const decoded = dcnet.pb.AddThemeSpaceReply.decode(reply);
-        console.log("AddThemeSpace decoded", decoded);
         return decoded.flag;
       }
       console.warn("AddThemeSpace error:", error);
@@ -446,9 +440,7 @@ export class CommentClient {
         messageBytes,
         30000
       );
-      console.log("PublishCommentToTheme reply", reply);
       const decoded = dcnet.pb.PublishCommentToThemeReply.decode(reply);
-      console.log("PublishCommentToTheme decoded", decoded);
       return decoded.flag;
     } catch (error: any) {
       if (error.message.indexOf(Errors.INVALID_TOKEN.message) != -1) {
@@ -474,9 +466,7 @@ export class CommentClient {
           messageBytes,
           30000
         );
-        console.log("PublishCommentToTheme reply", reply);
         const decoded = dcnet.pb.PublishCommentToThemeReply.decode(reply);
-        console.log("PublishCommentToTheme decoded", decoded);
         return decoded.flag;
       }
       console.warn("PublishCommentToTheme error:", error);
@@ -525,9 +515,7 @@ export class CommentClient {
         messageBytes,
         30000
       );
-      console.log("ConfigThemeObjAuth reply", reply);
       const decoded = dcnet.pb.ConfigThemeObjAuthReply.decode(reply);
-      console.log("ConfigThemeObjAuth decoded", decoded);
       return decoded.flag;
     } catch (error: any) {
       if (error.message.indexOf(Errors.INVALID_TOKEN.message) != -1) {
@@ -547,9 +535,7 @@ export class CommentClient {
           messageBytes,
           30000
         );
-        console.log("ConfigThemeObjAuth reply", reply);
         const decoded = dcnet.pb.GetUserCommentsReply.decode(reply);
-        console.log("ConfigThemeObjAuth decoded", decoded);
         return decoded.flag;
       }
       console.warn("ConfigThemeObjAuth error:", error);
@@ -590,9 +576,7 @@ export class CommentClient {
         messageBytes,
         30000
       );
-      console.log("DeleteSelfComment reply", reply);
       const decoded = dcnet.pb.DeleteSelfCommentReply.decode(reply);
-      console.log("DeleteSelfComment decoded", decoded);
       return decoded.flag;
     } catch (error: any) {
       if (error.message.indexOf(Errors.INVALID_TOKEN.message) != -1) {
@@ -618,9 +602,7 @@ export class CommentClient {
           messageBytes,
           30000
         );
-        console.log("DeleteSelfComment reply", reply);
         const decoded = dcnet.pb.DeleteSelfCommentReply.decode(reply);
-        console.log("DeleteSelfComment decoded", decoded);
         return decoded.flag;
       }
       console.warn("DeleteSelfComment error:", error);
@@ -661,9 +643,7 @@ export class CommentClient {
         messageBytes,
         30000
       );
-      console.log("DeleteCommentToObj reply", reply);
       const decoded = dcnet.pb.DeleteCommentToObjReply.decode(reply);
-      console.log("DeleteCommentToObj decoded", decoded);
       return decoded.flag;
     } catch (error: any) {
       if (error.message.indexOf(Errors.INVALID_TOKEN.message) != -1) {
@@ -689,9 +669,7 @@ export class CommentClient {
           messageBytes,
           30000
         );
-        console.log("DeleteCommentToObj reply", reply);
         const decoded = dcnet.pb.DeleteCommentToObjReply.decode(reply);
-        console.log("DeleteCommentToObj decoded", decoded);
         return decoded.flag;
       }
       console.warn("DeleteSelfComment error:", error);
@@ -713,6 +691,9 @@ export class CommentClient {
     message.theme = new TextEncoder().encode(theme);
     message.appId = new TextEncoder().encode(appId);
     message.themeAuthor = new TextEncoder().encode(themeAuthor);
+    if (userPubkey !== themeAuthor) {
+      message.operatorPubkey = new TextEncoder().encode(userPubkey);
+    }
     message.blockheight = blockheight;
     message.commentBlockheight = commentBlockHeight;
     message.commentCid = new TextEncoder().encode(commentCid);
@@ -731,9 +712,7 @@ export class CommentClient {
         messageBytes,
         30000
       );
-      console.log("SetObjCommentPublic reply", reply);
       const decoded = dcnet.pb.SetObjCommentPublicReply.decode(reply);
-      console.log("SetObjCommentPublic decoded", decoded);
       return decoded.flag;
     } catch (error: any) {
       if (error.message.indexOf(Errors.INVALID_TOKEN.message) != -1) {
@@ -759,9 +738,7 @@ export class CommentClient {
           messageBytes,
           30000
         );
-        console.log("SetObjCommentPublic reply", reply);
         const decoded = dcnet.pb.SetObjCommentPublicReply.decode(reply);
-        console.log("SetObjCommentPublic decoded", decoded);
         return decoded.flag;
       }
       console.warn("SetObjCommentPublic error:", error);
@@ -795,9 +772,7 @@ export class CommentClient {
         30000,
         signal,
       );
-      // console.log("IsThemeExist reply", reply);
       const decoded = dcnet.pb.IsThemeExistReply.decode(reply);
-      // console.log("IsThemeExist decoded", decoded);
       if (decoded.flag == 0) {
         return true;
       }
@@ -840,10 +815,7 @@ export class CommentClient {
         messageBytes,
         30000
       );
-      console.log("GetThemeObj reply", reply);
       const decoded = dcnet.pb.GetThemeObjReply.decode(reply);
-      console.log("GetThemeObj decoded", decoded);
-      console.log("GetThemeObj decoded.toJSON()", decoded.toJSON());
       const objsData = decoded.objsData
         ? uint8ArrayToString(decoded.objsData)
         : "";
@@ -872,10 +844,7 @@ export class CommentClient {
           messageBytes,
           30000
         );
-        console.log("GetThemeObj reply", reply);
         const decoded = dcnet.pb.GetThemeObjReply.decode(reply);
-        console.log("GetThemeObj decoded", decoded);
-        console.log("GetThemeObj decoded.toJSON()", decoded.toJSON());
         const objsData = decoded.objsData
           ? uint8ArrayToString(decoded.objsData)
           : "";
@@ -1071,10 +1040,7 @@ export class CommentClient {
         messageBytes,
         30000
       );
-      console.log("GetUserComments reply", reply);
       const decoded = dcnet.pb.GetUserCommentsReply.decode(reply);
-      console.log("GetUserComments decoded", decoded);
-      console.log("GetUserComments decoded.toJSON()", decoded.toJSON());
       const commentsData = decoded.commentsData
         ? uint8ArrayToString(decoded.commentsData)
         : "";
@@ -1097,10 +1063,7 @@ export class CommentClient {
           messageBytes,
           30000
         );
-        console.log("GetUserComments reply", reply);
         const decoded = dcnet.pb.GetUserCommentsReply.decode(reply);
-        console.log("GetUserComments decoded", decoded);
-        console.log("GetUserComments decoded.toJSON()", decoded.toJSON());
         const commentsData = decoded.commentsData
           ? uint8ArrayToString(decoded.commentsData)
           : "";

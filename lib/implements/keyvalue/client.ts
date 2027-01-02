@@ -57,9 +57,7 @@ export class KeyValueClient {
         messageBytes,
         30000
       );
-      console.log("ConfigThemeObjAuth reply", reply);
       const decoded = dcnet.pb.ConfigThemeObjAuthReply.decode(reply);
-      console.log("ConfigThemeObjAuth decoded", decoded);
       return decoded.flag;
     } catch (error: any) {
       if (error.message.indexOf(Errors.INVALID_TOKEN.message) != -1) {
@@ -79,9 +77,7 @@ export class KeyValueClient {
           messageBytes,
           30000
         );
-        console.log("ConfigThemeObjAuth reply", reply);
         const decoded = dcnet.pb.GetUserCommentsReply.decode(reply);
-        console.log("ConfigThemeObjAuth decoded", decoded);
         return decoded.flag;
       }
       console.warn("ConfigThemeObjAuth error:", error);
@@ -279,9 +275,7 @@ export class KeyValueClient {
         messageBytes,
         30000
       );
-      console.log("SetKeyValue reply", reply);
       const decoded = dcnet.pb.SetKeyValueReply.decode(reply);
-      console.log("SetKeyValue decoded", decoded);
       return [decoded.flag, decoded.timestamp as number];
     } catch (error: any) {
       if (error.message.indexOf(Errors.INVALID_TOKEN.message) != -1) {
@@ -339,9 +333,7 @@ export class KeyValueClient {
         messageBytes,
         30000
       );
-      console.log("GetValueWithKey reply", reply);
       const decoded = dcnet.pb.GetValueWithKeyReply.decode(reply);
-      console.log("GetValueWithKey decoded", decoded);
       if(decoded.flag == 0) {
         return decoded.value;
       }
@@ -364,9 +356,7 @@ export class KeyValueClient {
           messageBytes,
           30000
         );
-        console.log("GetValueWithKey reply", reply);
         const decoded = dcnet.pb.GetValueWithKeyReply.decode(reply);
-        console.log("GetValueWithKey decoded", decoded);
         if(decoded.flag == 0) {
           return decoded.value;
         }
@@ -411,9 +401,7 @@ export class KeyValueClient {
         messageBytes,
         30000
       );
-      console.log("GetValuesWithKeys reply", reply);
       const decoded = dcnet.pb.GetValuesWithKeysReply.decode(reply);
-      console.log("GetValuesWithKeys decoded", decoded);
       if(decoded.flag == 0) {
         return decoded.keyValues;
       }
@@ -436,9 +424,7 @@ export class KeyValueClient {
           messageBytes,
           30000
         );
-        console.log("GetValuesWithKeys reply", reply);
         const decoded = dcnet.pb.GetValuesWithKeysReply.decode(reply);
-        console.log("GetValuesWithKeys decoded", decoded);
         if(decoded.flag == 0) {
           return decoded.keyValues;
         }
@@ -493,9 +479,7 @@ export class KeyValueClient {
         30000,
         signal,
       );
-      // console.log("getValuesWithIndex reply", reply);
       const decoded = dcnet.pb.GetValuesWithIndexReply.decode(reply);
-      // console.log("getValuesWithIndex decoded", decoded);
       if(decoded.flag == 0) {
         return decoded.keyValues;
       }
@@ -521,9 +505,7 @@ export class KeyValueClient {
           30000,
           signal,
         );
-        console.log("GetValuesWithIndex reply", reply);
         const decoded = dcnet.pb.GetValuesWithIndexReply.decode(reply);
-        console.log("GetValuesWithIndex decoded", decoded);
         if(decoded.flag == 0) {
           return decoded.keyValues;
         }

@@ -1080,60 +1080,55 @@ export class CommentManager {
     themeAuthor: string,
     commentKey: string,
   ): Promise<[number | null, Error | null]> {
+    let client = this.context.AccountBackupDc?.client;
+    let temporary = false;
     try {
-      if (!this.context.AccountBackupDc?.client) {
-        return [null, Errors.ErrNoDcPeerConnected];
-      }
-      if (!this.context.publicKey) {
-        return [null, Errors.ErrPublicKeyIsNull];
-      }
-      if (this.context.AccountBackupDc.client.token == "") {
-        await this.context.AccountBackupDc.client.GetToken(
-          appId,
-          this.context.publicKey.string(),
-          this.context.sign,
-        );
-      }
+      const actor = this.context.publicKey?.string();
+      if (!actor) return [null, Errors.ErrPublicKeyIsNull];
       const parts = commentKey.split("/");
-      if (parts.length < 2) {
+      const height = Number(parts[0]);
+      if (parts.length !== 2 || !/^[0-9]+$/.test(parts[0]!) || !parts[1] ||
+          !Number.isSafeInteger(height) || height <= 0 || height > 0xffffffff) {
         return [null, Errors.ErrCommentKeyInvalid];
       }
-      const blockHeight = (await this.chainUtil.getBlockHeight()) || 0;
-      const commentCid = parts[1]!;
-      const commentBlockHeight = parts[0]!;
-      // commentBlockHeight 转32位无符号整数
-      const commentBlockHeightUint32 = parseUint32(commentBlockHeight);
-      const hValue: Uint8Array = uint32ToLittleEndianBytes(
-        blockHeight ? blockHeight : 0,
-      );
-      const themeValue: Uint8Array = new TextEncoder().encode(theme);
-      const appIdValue: Uint8Array = new TextEncoder().encode(appId);
-      const authValue: Uint8Array = new TextEncoder().encode(themeAuthor);
-      const cidValue: Uint8Array = new TextEncoder().encode(commentCid);
-      const preSign = new Uint8Array([
-        ...themeValue,
-        ...appIdValue,
-        ...authValue,
-        ...hValue,
-        ...cidValue,
+      const delegated = actor !== themeAuthor;
+      if (delegated || !client) {
+        const owner = Ed25519PubKey.edPubkeyFromStr(themeAuthor);
+        const remote = await this.dc.connectToUserDcPeer(owner.raw);
+        if (!remote) return [null, Errors.ErrNoPeerIdIsNull];
+        client = remote;
+        temporary = true;
+      }
+      const current = () => {
+        if (this.context.publicKey?.string() !== actor) throw new CommentError("Account changed");
+      };
+      current();
+      if (!client.token) await client.GetToken(appId, actor, this.context.sign);
+      const blockHeight = await this.chainUtil.getBlockHeight();
+      if (!blockHeight) throw new CommentError("Publication height unavailable");
+      const enc = new TextEncoder();
+      const commentCid = parts[1];
+      const h = uint32ToLittleEndianBytes(blockHeight);
+      // Keep the v1 owner signature byte-for-byte compatible with older peers.
+      // v2 is length-delimited and includes the operator and original row height.
+      const preSign = delegated ? new Uint8Array([
+        ...enc.encode("dcnet.comment.publish.v2\0"),
+        ...[theme, appId, themeAuthor, actor, commentCid].flatMap(value => {
+          const bytes = enc.encode(value);
+          return [...uint32ToLittleEndianBytes(bytes.length), ...bytes];
+        }),
+        ...h, ...uint32ToLittleEndianBytes(height),
+      ]) : new Uint8Array([
+        ...enc.encode(theme), ...enc.encode(appId), ...enc.encode(themeAuthor), ...h, ...enc.encode(commentCid),
       ]);
+      current();
       const signature = await this.context.sign(preSign);
-      const userPubkey = this.context.getPublicKey();
-      const commentClient = new CommentClient(
-        this.context.AccountBackupDc.client,
-        this.dcNodeClient,
-        this.context,
-      );
+      current();
+      const commentClient = new CommentClient(client, this.dcNodeClient, this.context);
       const res = await commentClient.setObjCommentPublic(
-        appId,
-        theme,
-        themeAuthor,
-        blockHeight || 0,
-        userPubkey.string(),
-        commentCid,
-        commentBlockHeightUint32,
-        signature,
+        appId, theme, themeAuthor, blockHeight, actor, commentCid, height, signature,
       );
+      current();
       if (res !== 0) {
         return [res, new CommentError("setObjCommentPublic error")];
       }
@@ -1141,6 +1136,8 @@ export class CommentManager {
     } catch (err) {
       console.warn("setObjCommentPublic error:", err);
       throw err;
+    } finally {
+      await this.closeTemporaryClient(client, temporary);
     }
   }
 

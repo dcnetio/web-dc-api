@@ -12012,6 +12012,9 @@ export namespace dcnet {
 
             /** SetObjCommentPublicRequest vaccount */
             vaccount?: (Uint8Array|null);
+
+            /** SetObjCommentPublicRequest operatorPubkey */
+            operatorPubkey?: (Uint8Array|null);
         }
 
         /** Represents a SetObjCommentPublicRequest. */
@@ -12046,6 +12049,9 @@ export namespace dcnet {
 
             /** SetObjCommentPublicRequest vaccount. */
             public vaccount: Uint8Array;
+
+            /** SetObjCommentPublicRequest operatorPubkey. */
+            public operatorPubkey: Uint8Array;
 
             /**
              * Creates a new SetObjCommentPublicRequest instance using the specified properties.

@@ -18,6 +18,8 @@ const logger = createLogger("CommentModule");
  * 处理评论相关功能
  */
 export class CommentModule implements DCModule, ICommentOperations {
+  /** SDK wire support only. The owner's node enforces the actual grant. */
+  readonly delegatedPublishComment = true;
   readonly moduleName = CoreModuleName.COMMENT;
   private context!: DCContext;
   private commentManager!: CommentManager;
@@ -379,7 +381,7 @@ export class CommentModule implements DCModule, ICommentOperations {
   }
 
   /**
-   * 将某条评论精选公开(仅评论对象/主题的拥有者可调用)
+   * 主题作者或主题个人 ADMIN 逐条公开评论，委托操作要求主题节点支持 v2。
    * @param theme 主题
    * @param themeAuthor 主题作者
    * @param commentKey 评论键

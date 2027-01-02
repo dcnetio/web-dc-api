@@ -8,10 +8,12 @@ import { Ed25519PrivKey } from "../common/dc-key/ed25519";
  * 提供评论系统的所有功能操作
  */
 export interface ICommentOperations {
+  /** SDK wire support only. The owner's node enforces the actual grant. */
+  readonly delegatedPublishComment?: boolean;
   /**
    * 为指定主题开通评论功能
    * @param theme 主题/对象标识符
-   * @param openFlag 开放标志 0-公开(任何人可读写) 1-私密(任何登录用户都可写评论,但每条评论默认仅"评论者本人+主题作者(管理员)"可见;主题作者可 setObjCommentPublic 精选公开某条评论) 2-鉴权(需被授权才能访问)
+   * @param openFlag 开放标志 0-公开(任何人可读写) 1-私密(任何登录用户都可写评论,但每条评论默认仅本人、主题作者和主题个人 ADMIN 可见，符合条件时可逐条精选) 2-鉴权(需被授权才能访问)
    * @param commentSpace 可选，评论空间上限大小(字节)，默认50MB
    * @param appId 可选，覆盖当前 DC 上下文的 appId（用于在另一个应用命名空间下创建主题，如平台侧代生成应用管理其留言主题）
    * @returns 操作结果  0:成功 1:评论空间没有配置 2:评论空间不足 3:评论数据同步中
@@ -130,7 +132,7 @@ export interface ICommentOperations {
    * @param themeAuthor 主题作者的公钥
    * @param commentType 评论类型
    * @param comment 评论内容
-   * @param openFlag 可选，评论可见性 0-公开(所有人可见) 1-私密(仅评论者本人+主题作者可见;主题作者可 setObjCommentPublic 精选公开)
+   * @param openFlag 可选，评论可见性 0-公开(所有人可见) 1-私密(仅本人、主题作者和主题个人 ADMIN 可见，符合条件时可逐条精选)
    * @param refercommentkey 可选，引用的评论键；回复仍使用 commentType=0
    * @param appId 可选，覆盖当前 DC 上下文的 appId
    * @returns 评论发布结果
@@ -159,7 +161,7 @@ export interface ICommentOperations {
   ): Promise<[number | null, Error | null]>;
 
   /**
-   * 将某条评论精选公开,使其对所有人可见(仅评论对象/主题的拥有者可调用)
+   * 将普通私密评论对主题读者公开。主题作者或获个人 ADMIN 授权的管理员可操作，后者需要支持 v2 的节点。
    * @param theme 主题/对象标识符
    * @param themeAuthor 主题作者的公钥
    * @param commentKey 评论的唯一键

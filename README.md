@@ -717,6 +717,8 @@ console.log("records:", recordCount);
 
 常用补充接口：`getValues`、`getBatch`、`getWithTimeOrder`、`setWithCount`、`getDBCount`、`getDbAuthList`、`GetUserOwnAuth`、`GetUserAuth`。删除一个 key 时使用 `set(store, key, "", "")`。
 
+共享审核库按申请版本批量查询时，使用 `getBatch(store, keys.join(","), themeAuthor)`，每次最多 100 个键。升级后的节点对全部为有效 `rv4_` 审核键的批次按顺序返回，每行有且仅有一个键。只有该键明确返回 JSON null 才能判定待审核。旧节点空响应、错误或顺序不匹配均标为未确认，打开详情核对原申请和当前决定。
+
 ### 类型化仓储
 
 SDK 导出 `BaseEntity`、`EntityRepository`、`Entity`、`Column`、`Index` 和 `composeCompositeIndexValue`。它们建立在 KeyValue 之上，提供实体校验、保存、局部更新、主键查询、单字段/复合索引查询及分页读取。
@@ -1050,12 +1052,14 @@ console.log(comments);
 | 值 | 名称 | 主题行为 |
 | --- | --- | --- |
 | `0` | `PUBLIC` | 已登录用户无需额外主题授权即可读写 |
-| `1` | `PRIVATE` | 登录用户可评论；评论默认仅评论者和主题作者可见，作者可精选公开 |
+| `1` | `PRIVATE` | 按主题授权投稿，默认仅本人、主题作者与该主题个人 ADMIN 可见。作者或符合下述 v2 条件的管理员可精选 |
 | `2` | `AUTH` | 建立权限列表并对写入鉴权；配合 `auth_` 主题名实现读写都鉴权 |
 | `3` | `AUTH_WRITE` | 写入需授权；使用非 `auth_` 主题名时已登录用户无需额外授权即可读 |
 | `4` | `REPORTED` | 服务端举报/审核状态，不要用它创建主题 |
 
 `addThemeObj` 的第二个参数是主题开放模式；`publishCommentToTheme` 的第五个参数只是当前评论的可见性，只应传 `OpenFlag.PUBLIC` 或 `OpenFlag.PRIVATE`，不要在这两个位置混用语义。点赞、踩和转发使用 `CommentType.Up`、`CommentType.Down`、`CommentType.Transfer`；私密评论精选公开使用 `setObjCommentPublic`。
+
+主题作者仍用原签名。升级作者节点和备份节点后，支持 `dc.comment.delegatedPublishComment === true` 的 SDK 也允许该主题单独授权的 ADMIN 用本人签名逐条公开。保持原 themeAuthor，传入完整的 blockheight/commentCid。SDK 将请求路由至作者节点。只适用于私密鉴权评论主题，不适用于 _noall、授权列表、KV、虚拟账号代签或全员权限。返回码为 0 且无错误后，按原键回读 status=0。旧节点拒绝时不可绕过。公开列表、单条详情和回读都使用 `getThemeComments`。受保护主题的个人历史副本保留提交时状态，普通第三人不能通过 `getUserComments` 查看这些副本。
 
 ### 鉴权评论主题
 

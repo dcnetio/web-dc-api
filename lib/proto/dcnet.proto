@@ -756,6 +756,9 @@ message SetObjCommentPublicRequest{
     bytes commentCid  = 6; //发布的评论CID
     bytes signature = 7 ; //发送者私钥对（objCid+appId+themeAuthor+blockheight+commentCid)的签名
     bytes vaccount = 8 ; //虚拟账号,可选,如果有虚拟账号
+    // Optional personal theme ADMIN. Empty keeps the legacy author signature.
+    // v2 signs the operator and both heights together with the complete target.
+    bytes operatorPubkey = 9;
 }
 
 
@@ -1246,24 +1249,24 @@ message DeductUserAIProxyOpTimesRequest {
     bytes themeAuthor = 3;//发布状态汇聚对象的的pubkey
     bytes theme = 4; //状态汇聚对象
     bytes service = 5; //服务名
-    uint32 cost = 6; //本次调用扣减的积分数（发起节点已算好，0表示接收方自行从配置读取）
-    bytes usedStats = 7; //发起节点扣费后的已用量快照（JSON编码的AIUserAccessCount），供接收节点双向对齐
+    uint32 cost = 6; //旧字段，V3 必须为 0，禁止直接累加扣款
+    bytes usedStats = 7; //V3 必填，JSON 编码的 aiUsageSnapshot
 }
 
 message DeductUserAIProxyOpTimesReply {
-    uint32 flag = 1; //0:成功 1:操作次数不足 2:其他失败
-    bytes usedStats = 2; //若接收节点已用量高于发起节点，回传自身快照（JSON编码的AIUserAccessCount），让发起节点同步
+    uint32 flag = 1; //203 表示 V3 快照合并成功
+    bytes usedStats = 2; //有更高的累计用量时返回 aiUsageSnapshot
 }
 
 message NotifyUserAIProxyOpIncreaseRequest {
     bytes userPubkey  = 1; 
-    bytes subThemeReq = 2;// 子主题AI调用请求数据包
-    bytes remark = 3; //备注信息
+    bytes subThemeReq = 2;// V3 计费消息为零字节后接签名的原始请求
+    bytes remark = 3; //配置变更通知或 ai-user-v3/、ai-parent-v3/ 加显式操作 JSON
 }
 
 
 message NotifyUserAIProxyOpIncreaseReply {
-    uint32 flag = 1; //0:成功 1:其他失败
+    uint32 flag = 1; //0 配置通知成功，203 V3 计费确认，409 任务归属冲突
     bytes err = 2; //错误信息
 }
 
@@ -1291,8 +1294,8 @@ message GetAIProxyUsageFromPeerRequest {
 }
 
 message GetAIProxyUsageFromPeerReply {
-    uint32 flag = 1;
-    bytes usedStats = 2; //序列化后的 AIUserAccessCount，仅用于 MergeUsedStats
+    uint32 flag = 1; //203 表示 V3
+    bytes usedStats = 2; //JSON 编码的 aiUsageSnapshot，无记录时为空
 }
 
 
